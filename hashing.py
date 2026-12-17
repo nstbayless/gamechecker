@@ -9,7 +9,6 @@ from . import readers
 # label: what was hashed; crc/sha1/md5: raw bytes; size: how many bytes went in
 Hashes = namedtuple("Hashes", "label crc sha1 md5 size")
 CART_MAX = 128 << 20
-HEADERED_EXTS = (".nes", ".fds", ".smc", ".sfc", ".swc", ".fig", ".lnx", ".a78", ".n64", ".v64")
 
 
 def of_chunks(label, chunks):
@@ -36,7 +35,7 @@ def payload(data, ext):
         return data[64:]
     if head[1:10] == b"ATARI7800":
         return data[128:]
-    if ext in (".smc", ".sfc", ".swc", ".fig") and size % 1024 == 512:
+    if ext in (".smc", ".sfc", ".swc", ".fig", ".pce") and size % 1024 == 512:
         return data[512:]
     if head[:4] in (b"\x37\x80\x40\x12", b"\x40\x12\x37\x80") and size % 4 == 0:
         d = bytearray(data)

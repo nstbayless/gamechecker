@@ -2,7 +2,9 @@
 
 Evidence, strongest first:
   1. a SHA1/MD5 (or CRC32 and size) over all of the game's data        -> FOUND
-  2. its header's product code and title, its file name, its size      -> UNSURE
+     in libretro's database, else in RetroAchievements' list
+  2. a hash of just its start-up parts, its header's title and product
+     code, its file name, its size                                     -> UNSURE
 The second kind is weighed together, so one wrong clue is outvoted by two good ones.
 """
 import os
@@ -11,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 
 from . import hashing, headers, names, readers, systems
 from .database import Database
+from .retroachievements import RetroAchievements, rom_hashes, startup_hash
 
 FOUND, UNSURE, NOT_FOUND = "found", "unsure", "not found"
 MIN_HASHED = 1024  # a match on less data than this proves little
@@ -28,7 +31,8 @@ class System:
 class Game:
     path: str
     certainty: str = NOT_FOUND
-    id: str = None          # "system/name-slug" of the database entry; None if there is no exact entry
+    id: str = None          # "system/name-slug" of the database entry ("system/ra-1234" if only
+                            # RetroAchievements has it); None if there is no exact entry
     system: System = field(default_factory=System)
     name: str = None        # full name as listed: "Silpheed (USA)"
     title: str = None       # without tags: "Silpheed"
@@ -38,6 +42,7 @@ class Game:
     matched_by: list = field(default_factory=list)    # the evidence
     sha1: str = None        # of the game's data without any added header; None if not worked out
     matched_bytes: int = 0  # how much data a matching hash covers; 0 if there is none
+    based_on: str = None    # the original game, if this is a modified version with a name of its own
     database: str = None
     metadata: dict = field(default_factory=dict)      # genre, developer, release year ...
     also_matches: list = field(default_factory=list)  # other entries the evidence fits
@@ -126,16 +131,43 @@ class _File:
         return headers.Header(None, None, None)
 
 
-_db = None
+_db = _ra = None
 
 
-def identify(path, db=None):
-    """Raises OSError if the file cannot be read and DatabaseMissing if there is no index."""
+def default_database():
     global _db
-    if db is None:
-        db = _db = _db or Database()
+    _db = _db or Database()
+    return _db
+
+
+def forget_databases():
+    """Reopen them at the next use, e.g. after an update."""
+    global _db, _ra
+    _db = _ra = None
+
+
+def identify(path, db=None, ra=None):
+    """Raises OSError if the file cannot be read and DatabaseMissing if there is no index."""
+    global _ra
+    db = db or default_database()
+    if ra is None:
+        ra = _ra = _ra or RetroAchievements()
     f = _File(os.fspath(path))
-    game = _by_contents(f, db) or _by_clues(f, db)
+    f.ra = None
+    game = _by_contents(f, db, ra)
+    if game:
+        _fill_gaps(game, db)
+    f.ra = f.ra or _achievements(f, ra)
+    if not game:
+        game = _by_clues(f, db)
+        _fill_gaps(game, db)
+        if f.ra and f.ra.whole:
+            game = _listed_by_ra(f, game)
+        elif f.ra and not any("RetroAchievements" in m for m in game.matched_by):
+            # The titles differ ("999: Nine Hours ..." / "Nine Hours ..."), so it could not vote for this game.
+            game.notes.append(f"RetroAchievements lists its {f.ra.what} as {f.ra.title}")
+    if f.ra:
+        game.metadata["retroachievements_id"] = f.ra.id
     game.notes = f.notes + game.notes
     return game
 
@@ -143,7 +175,7 @@ def identify(path, db=None):
 # --------------------------------------------------------------------------
 # strong evidence
 # --------------------------------------------------------------------------
-def _by_contents(f, db):
+def _by_contents(f, db, ra):
     if f.entries:
         recs = db.by_fingerprint(hashing.romset_fingerprint(f.entries))
         if recs:
@@ -152,6 +184,8 @@ def _by_contents(f, db):
     f.partial = f.sha1 = None
     for h in f.hashes(db):
         f.sha1 = h.sha1.hex()
+        if f.rom is not None and h.size >= MIN_HASHED:
+            f.ra = f.ra or ra.lookup(h.md5, h.label, h.size, True)
         recs, how = db.by_hash(h)
         if how == "crc32":
             unsized = [r for r in recs if r.size is None]
@@ -167,6 +201,39 @@ def _by_contents(f, db):
             _note_code_conflict(game, code, db.by_code(code, game.system.id) if code else [])
             return game
     return None
+
+
+def _achievements(f, ra):
+    """RetroAchievements' entry for the file, if _by_contents stopped before finding it."""
+    if f.rom is not None:
+        ours = [(h.md5, h.label, h.size) for h in hashing.of_rom(f.rom, f.rom_ext) if h.size >= MIN_HASHED]
+        for md5, what, size in ours + rom_hashes(f.rom):
+            hit = ra.lookup(md5, what, size, True)
+            if hit:
+                return hit
+
+    def read(off, n):
+        return f.rom[off:off + n] if f.rom is not None else readers.FileSrc(f.path).read(off, n)
+    start = startup_hash(f.system, read, f.disc) if f.rom is not None or f.entries is None or f.disc else None
+    return ra.lookup(*start, False) if start else None
+
+
+def _listed_by_ra(f, guess):
+    """RetroAchievements knows this exact file. Its list has only a title, so the region and
+    the rest come from the game that the header points to (`guess`)."""
+    e = f.ra
+    same = guess.name and names.key(guess.name) in {names.key(t) for t in [e.title] + e.other_titles}
+    game = Game(f.path, FOUND, f"{e.system}/ra-{e.id}", System(e.system, systems.name_of(e.system), FOUND),
+                name=e.title, title=e.title, region=guess.region, tags=list(e.tags), serial=guess.serial,
+                matched_by=[f"md5 of the {e.what}"], sha1=f.sha1, matched_bytes=e.size,
+                database="RetroAchievements", metadata=dict(guess.metadata) if same else {})
+    if same and not e.tags:
+        game.notes.append("RetroAchievements knows this exact file but libretro does not: possibly a "
+                          "translation or other modified version")
+    elif guess.id and not same:
+        game.based_on = guess.name
+        game.notes.append(f"its header says {guess.name}")
+    return game
 
 
 def _note_code_conflict(game, code, owners):
@@ -186,7 +253,7 @@ def _by_clues(f, db):
             clues.append((3, f"title in the header ({header.title})", db.by_title(header.title, sid)))
         if header.code:
             clues.append((3, f"product code in the header ({header.code})", db.by_code(header.code, sid)))
-        by_name = [r for r in db.by_filename(f.name) if r.system == sid] or db.by_title(f.stem, sid)
+        by_name = [r for r in db.by_filename(f.name) if r.system == sid] or db.by_title(names.of_file(f.stem), sid)
         clues.append((2, "file name", by_name))
         if sid in _NO_CODE and f.disc and f.disc.first("data"):
             recs = [r for size, _ in hashing.track_sizes(f.disc.first("data")) for r in db.by_size(size, sid)]
@@ -202,6 +269,10 @@ def _by_clues(f, db):
     if f.partial:
         h, recs, how = f.partial
         clues.insert(0, (5, f"{how} only, of {h.size} bytes", recs))
+
+    if f.ra:
+        recs = next(filter(None, (db.by_title(t, sid) for t in [f.ra.title] + f.ra.other_titles)), [])
+        clues.insert(0, (4, f"md5 of the {f.ra.what} (RetroAchievements: {f.ra.title})", recs))
 
     votes = {}  # title key -> [weight, descriptions, records]
     for weight, what, recs in clues:
@@ -221,6 +292,9 @@ def _by_clues(f, db):
         game = _game(f, recs, UNSURE, reasons, want, **extra)
         if header.code:
             _note_code_conflict(game, header.code, db.by_code(header.code, sid))
+    elif f.ra:
+        game = Game(f.path, UNSURE, f"{f.ra.system}/ra-{f.ra.id}", _system(f), f.ra.title, f.ra.title, header.region,
+                    list(f.ra.tags), header.code, [clues[0][1]], f.sha1, database="RetroAchievements")
     elif header.title or f.partial:
         game = Game(f.path, UNSURE, region=header.region, serial=header.code, **extra)
         game.name = game.title = header.title or names.title(f.stem)
@@ -250,6 +324,18 @@ def _system(f):
 
 def _metadata(rec):
     return {k: v for k, v in rec.meta.items() if k not in ("region", "set_fp1", "set_fpm1", "rom_name")}
+
+
+def _fill_gaps(game, db):
+    """Entries are uneven: take what is the same for every release of a game from its other
+    releases, if they agree. Not dates, which differ between regions."""
+    if not game.id or not game.database:
+        return
+    others = [r for r in db.by_title(game.name, game.system.id) if names.key(r.name) == names.key(game.name)]
+    for what in ("developer", "publisher", "franchise", "genre"):
+        values = {names.key(str(r.meta[what])): r.meta[what] for r in others if r.meta.get(what)}
+        if not game.metadata.get(what) and len(values) == 1:
+            game.metadata[what] = next(iter(values.values()))
 
 
 def _ranking(f, want):

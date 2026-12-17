@@ -1,4 +1,4 @@
-"""python3 -m unittest romid.tests.test_romid   (from the folder that contains romid/)
+"""python3 -m unittest gamechecker.tests.test_gamechecker   (from the folder that contains gamechecker/)
 
 Everything is synthetic: no ROMs, game database or external programs are needed."""
 import hashlib
@@ -12,8 +12,8 @@ import unittest
 import zipfile
 import zlib
 
-import romid
-from romid import database, hashing, headers, names, readers
+import gamechecker
+from gamechecker import database, hashing, headers, names, readers
 
 
 def noise(n, seed=1):
@@ -50,6 +50,16 @@ class Base(unittest.TestCase):
         self.addCleanup(self.con.close)
         self.con.executescript(database._SCHEMA)
         self.systems = {}
+        self.ra = sqlite3.connect(os.path.join(self.dir, "ra.sqlite"))
+        self.addCleanup(self.ra.close)
+        self.ra.executescript("CREATE TABLE game(id INTEGER PRIMARY KEY, console INTEGER, title TEXT);"
+                              "CREATE TABLE hash(md5 BLOB PRIMARY KEY, game INTEGER) WITHOUT ROWID;")
+
+    def list_ra(self, console, title, data):
+        """Add a RetroAchievements entry; returns its number."""
+        n = self.ra.execute("INSERT INTO game(console, title) VALUES(?,?)", (console, title)).lastrowid
+        self.ra.execute("INSERT INTO hash VALUES(?,?)", (hashlib.md5(data).digest(), n))
+        return n
 
     def list(self, system, name, data=None, serial=None, crc_only=False, rom_name=None, **meta):
         """Add a database entry."""
@@ -74,9 +84,12 @@ class Base(unittest.TestCase):
 
     def identify_path(self, path):
         self.con.commit()
-        db = romid.Database(os.path.join(self.dir, "db.sqlite"))
+        self.ra.commit()
+        db = gamechecker.Database(os.path.join(self.dir, "db.sqlite"))
         self.addCleanup(db.con.close)
-        return romid.identify(path, db)
+        ra = gamechecker.RetroAchievements(os.path.join(self.dir, "ra.sqlite"))
+        self.addCleanup(ra.con.close)
+        return gamechecker.identify(path, db, ra)
 
 
 class Found(Base):
@@ -131,6 +144,72 @@ class Found(Base):
                 z.writestr(f"{i}.bin", c)
         g = self.identify_path(path)
         self.assertEqual((g.certainty, g.system.id, g.region, g.metadata), ("found", "arcade", "Europe", {}))
+
+
+def nds(title, code, junk=b"", seed=1):
+    rom = bytearray(noise(0x8000, seed))
+    rom[:16] = title.ljust(12, b"\0") + code
+    rom[0x12] = 0
+    rom[0xC0:0xC8] = b"\x24\xff\xae\x51\x69\x9a\xa2\x21"
+    for at, value in ((0x20, 0x4000), (0x2C, 0x800), (0x30, 0x5000), (0x3C, 0x800), (0x68, 0x6000)):
+        rom[at:at + 4] = struct.pack("<I", value)
+    startup = rom[:0x160] + rom[0x4000:0x4800] + rom[0x5000:0x5800] + rom[0x6000:0x6A00]
+    return bytes(rom) + junk, bytes(startup)
+
+
+class Achievements(Base):
+    def test_exact_hack(self):
+        self.list("Nintendo - Game Boy Advance", "Kirby (USA)", gba(), "A7KE", genre="Platform")
+        n = self.list_ra(5, "~Hack~ Kirby: Hard-Type", gba(seed=2))
+        g = self.identify("a.gba", gba(seed=2))
+        self.assertEqual((g.certainty, g.id, g.name, g.tags, g.region, g.matched_bytes),
+                         ("found", f"gba/ra-{n}", "Kirby: Hard-Type", ["Hack"], "USA", 65536))
+        self.assertEqual((g.metadata, g.notes), ({"retroachievements_id": n}, ["its header says Kirby (USA)"]))
+
+    def test_translation(self):
+        self.list("Nintendo - Game Boy Advance", "Kirby (Japan)", gba(), "A7KJ", genre="Platform")
+        n = self.list_ra(5, "Hoshi no Kirby | Kirby", gba(code=b"A7KJ", seed=2))
+        g = self.identify("a.gba", gba(code=b"A7KJ", seed=2))
+        self.assertEqual((g.certainty, g.name, g.region, g.metadata),
+                         ("found", "Hoshi no Kirby", "Japan", {"genre": "Platform", "retroachievements_id": n}))
+        self.assertIn("translation", g.notes[0])
+
+    def test_libretro_comes_first(self):
+        self.list("Nintendo - Game Boy Advance", "Kirby (USA)", gba())
+        n = self.list_ra(5, "Kirby's Other Name", gba())
+        g = self.identify("a.gba", gba())
+        self.assertEqual((g.id, g.name, g.metadata), ("gba/kirby-usa", "Kirby (USA)", {"retroachievements_id": n}))
+
+    def test_n64_file_listed_in_both_byte_orders(self):
+        z64 = b"\x80\x37\x12\x40" + noise(4092)
+        n64 = b"".join(z64[i:i + 4][::-1] for i in range(0, 4096, 4))
+        self.list("Nintendo - Nintendo 64", "Golf (USA)", n64)
+        n = self.list_ra(2, "Golf", z64)
+        g = self.identify("a.n64", n64)
+        self.assertEqual((g.id, g.metadata), ("n64/golf-usa", {"retroachievements_id": n}))
+
+    def test_nes_with_trailing_data(self):
+        self.list_ra(7, "~Homebrew~ Golf", noise(16384) + b"junk" * 32)
+        self.assertEqual(self.identify("a.nes", nes(noise(16384), b"junk" * 32)).certainty, "found")
+
+    def test_startup_parts_are_only_a_clue(self):
+        rom, startup = nds(b"KIRBY", b"AKWE")
+        self.list("Nintendo - Nintendo DS", "Kirby (USA)", serial="AKWE")
+        self.list_ra(18, "Kirby", startup)
+        g = self.identify("a.nds", rom)
+        self.assertEqual((g.certainty, g.id, g.matched_bytes), ("unsure", "nds/kirby-usa", 0))
+        self.assertIn("RetroAchievements: Kirby", g.matched_by[0])
+
+    def test_startup_parts_under_another_title(self):
+        rom, startup = nds(b"999HRPERDOOR", b"BSKE")
+        self.list("Nintendo - Nintendo DS", "Nine Hours (USA)", serial="BSKE")
+        self.list_ra(18, "999: Nine Hours", startup)
+        g = self.identify("a.nds", rom)
+        self.assertEqual((g.certainty, g.name), ("unsure", "Nine Hours (USA)"))
+        self.assertIn("999: Nine Hours", " ".join(g.notes))
+
+    def test_works_without_the_list(self):
+        self.assertIsNone(gamechecker.RetroAchievements(os.path.join(self.dir, "nope")).lookup(b"", "", 0, True))
 
 
 class Unsure(Base):
@@ -201,8 +280,53 @@ class NotFound(Base):
     def test_missing_file_and_missing_database(self):
         with self.assertRaises(OSError):
             self.identify_path(os.path.join(self.dir, "nope.gba"))
-        with self.assertRaises(romid.DatabaseMissing):
-            romid.Database(os.path.join(self.dir, "nope.sqlite"))
+        with self.assertRaises(gamechecker.DatabaseMissing):
+            gamechecker.Database(os.path.join(self.dir, "nope.sqlite"))
+
+
+class Extras(Base):
+    def test_gaps_are_filled_from_other_releases(self):
+        a = "Nintendo - Game Boy Advance"
+        self.list(a, "Kirby (USA)", gba(), releaseyear=2002)
+        self.list(a, "Kirby (Europe)", franchise="Kirby", publisher="Nintendo", releasemonth=3)
+        self.list(a, "Kirby (Japan)", franchise="Kirby", publisher="HAL")
+        g = self.identify("a.gba", gba())
+        self.assertEqual(g.metadata, {"releaseyear": 2002, "franchise": "Kirby"})  # publishers disagree
+
+    def test_collectors_file_names(self):
+        self.list("Nintendo - Nintendo Entertainment System", "Zelda II - The Adventure of Link (USA)")
+        for name in ("Zelda 2 - the Adventure of Link # NES.NES", "0123 - Zelda II - The Adventure of Link.nes"):
+            self.assertEqual(self.identify(name, nes(noise(16384))).id, "nes/zelda-ii-the-adventure-of-link-usa")
+
+    def art(self, game):
+        self.con.commit()
+        db = gamechecker.Database(os.path.join(self.dir, "db.sqlite"))
+        self.addCleanup(db.con.close)
+        return gamechecker.artwork(game, db)["boxart"]
+
+    def test_artwork_addresses(self):
+        self.list("Nintendo - Game Boy Advance", "Kirby & Co: 1 (USA)", gba())
+        self.list("Nintendo - Game Boy Advance", "Kirby & Co: 1 (Japan)")
+        arts = self.art(self.identify("a.gba", gba()))
+        self.assertEqual([a.release for a in arts], ["Kirby & Co: 1 (USA)", "Kirby & Co: 1 (Japan)"])
+        self.assertEqual(arts[0].url, "https://raw.githubusercontent.com/libretro-thumbnails/"
+                                      "Nintendo_-_Game_Boy_Advance/master/Named_Boxarts/Kirby%20_%20Co_%201%20%28USA%29.png")
+
+    def test_hack_uses_the_original_games_art(self):
+        self.list("Nintendo - Game Boy Advance", "Kirby (USA)", gba(), "A7KE")
+        self.list_ra(5, "~Hack~ Kirby: Hard-Type", gba(seed=2))
+        g = self.identify("a.gba", gba(seed=2))
+        self.assertEqual((g.based_on, [a.release for a in self.art(g)]), ("Kirby (USA)", ["Kirby (USA)"]))
+
+    def test_no_game_no_art(self):
+        self.assertEqual(self.art(self.identify("a.dat", b"hello")), [])
+        self.assertEqual(gamechecker.system_icons("nope"), {})
+        self.assertTrue(gamechecker.system_icons("snes")["game"].endswith("System-content.png"))
+
+    def test_sources(self):
+        self.assertEqual([s.id for s in gamechecker.sources()], ["libretro", "retroachievements"])
+        with self.assertRaises(ValueError):
+            gamechecker.update("nope")
 
 
 class Names(unittest.TestCase):
@@ -211,6 +335,7 @@ class Names(unittest.TestCase):
                 ("Star Fox Rev 2 (USA)", "Star Fox", ["USA"], ["Rev 2", "USA"]),
                 ("Boogie Wings (Euro v1.5, 92.12.07)", "Boogie Wings", ["Europe"], ["Euro v1.5, 92.12.07"]),
                 ("Kirby (U) [!]", "Kirby", ["USA"], ["U", "!"]),
+                ("Legend of Zelda Rev PRG0, The (USA)", "Legend of Zelda, The", ["USA"], ["Rev PRG0", "USA"]),
                 ("X (En,Ja)", "X", [], ["En,Ja"])):
             self.assertEqual((names.title(name), names.regions(name), names.tags(name)), (title, regions, tags))
 

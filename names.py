@@ -15,7 +15,7 @@ _VARIANT = re.compile(r"\b(beta|proto|prototype|demo|sample|hack|pirate|virtual 
                       r"debug|alt|kiosk|preview|program|switch online|collection|classic mini|gamecube)\b", re.I)
 
 
-_REV = re.compile(r"\s+(Rev \w+)$")  # some lists put it before the tags: "Star Fox Rev 2 (USA)"
+_REV = re.compile(r"\s+(Rev \w+)(?=$|, The$)")  # some lists put it before the tags: "Star Fox Rev 2 (USA)"
 _DUMP_FLAG = re.compile(r"\[(h|t|p|b|o|f|tr|T[-+]|cr)\b[^\]]*\]|\[[htpbof]\d+[^\]]*\]")  # "[h1]", "[T-En by X]"
 
 
@@ -31,6 +31,11 @@ def tags(name):
 def title(name):
     """The name without its tags."""
     return _REV.sub("", _untagged(name))
+
+
+def of_file(stem):
+    """The name in a file name without what collectors add: "0056 - Name", "Name # NES"."""
+    return re.sub(r"^\d{4} - |\s+#\s.*$", "", stem)
 
 
 def regions(name):

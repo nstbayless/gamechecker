@@ -1,9 +1,10 @@
 """libretro's game database (No-Intro, Redump, TOSEC, MAME, FBNeo ...) as one SQLite index.
 
-`python -m romid --update-db` downloads libretro's prebuilt RDBs (~54 MB) and converts them
+`python -m gamechecker --update libretro` downloads libretro's prebuilt RDBs (~54 MB) and converts them
 into a ~210 MB index; the download is deleted. The index is the one categorize.py uses, so
-both share a single copy. $ROMID_DB overrides where it is.
+both share a single copy. $GAMECHECKER_DB overrides where it is.
 """
+import email.utils
 import json
 import os
 import re
@@ -13,9 +14,10 @@ import urllib.request
 import zipfile
 
 from . import names
+from .web import HEADERS
 
 URL = "https://buildbot.libretro.com/assets/frontend/database-rdb.zip"
-PATH = os.environ.get("ROMID_DB") or os.path.expanduser("~/.cache/rom-categorize/libretro.sqlite")
+PATH = os.environ.get("GAMECHECKER_DB") or os.path.expanduser("~/.cache/rom-categorize/libretro.sqlite")
 ARCADE = ("MAME", "FBNeo", "HBMAME", "Atomiswave", "Sega - Naomi", "Sega - Naomi 2")
 SYSTEMS = {  # systems.json id -> database names
     "nes": ("Nintendo - Nintendo Entertainment System",),
@@ -81,7 +83,7 @@ class Database:
     def __init__(self, path=None):
         path = path or PATH
         if not os.path.exists(path):
-            raise DatabaseMissing(f"no game database at {path}; run: uv run --with msgpack python -m romid --update-db")
+            raise DatabaseMissing(f"no game database at {path}; run: uv run --with msgpack python -m gamechecker --update libretro")
         self.con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         self.sysnames = dict(self.con.execute("SELECT id, name FROM sys"))
         self.system_of = {db: sid for sid, dbs in SYSTEMS.items() for db in dbs}
@@ -185,15 +187,19 @@ def _code_keys(code):
 
 def update(path=None):
     """(Re)build the index. Needs msgpack and ~270 MB of disk while it runs."""
-    import msgpack
+    try:
+        import msgpack
+    except ImportError:
+        raise ImportError("updating the libretro database needs the msgpack package") from None
     path = path or PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
     archive, part = path + ".download", path + ".part"
     text = lambda v: v.decode("latin-1") if isinstance(v, bytes) else v  # noqa: E731
     try:
         print(f"downloading {URL} ...", file=sys.stderr)
-        req = urllib.request.Request(URL, headers={"User-Agent": "romid"})
+        req = urllib.request.Request(URL, headers=HEADERS)
         with urllib.request.urlopen(req, timeout=120) as r, open(archive, "wb") as f:
+            date = r.headers.get("Last-Modified")
             while chunk := r.read(1 << 20):
                 f.write(chunk)
         if os.path.exists(part):
@@ -226,6 +232,9 @@ def update(path=None):
                         con.execute("INSERT OR IGNORE INTO nm VALUES(?,?)", (r["rom_name"].lower(), rid))
         con.commit()
         con.close()
+        if date:  # so that the file's date says which version it is
+            when = email.utils.parsedate_to_datetime(date).timestamp()
+            os.utime(part, (when, when))
         os.replace(part, path)
     finally:
         for p in (archive, part):
