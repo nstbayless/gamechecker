@@ -1,21 +1,21 @@
 # gamechecker
 
 Identifies game ROMs and disc images: which game, which system, which region, and how sure it is.
-
-```python
-import gamechecker
-game = gamechecker.identify("Silpheed (USA).chd")
-game.certainty      # "found" | "unsure" | "not found"
-game.id             # "segacd/silpheed-usa"
-game.name           # "Silpheed (USA)"
-game.region         # "USA"
-game.system.id, game.system.certainty   # "segacd", "found"
-game.to_dict()      # everything, JSON-ready
-```
+A Rust library with a command-line tool, a C interface, and bindings for Python, Java, C#, Go and Lua.
 
 ```sh
-python3 -m gamechecker FILE_OR_FOLDER...          # one line per game
-python3 -m gamechecker --json FILE_OR_FOLDER...   # full results, one JSON object per line
+gamechecker FILE_OR_FOLDER...          # one line per game
+gamechecker --json FILE_OR_FOLDER...   # full results, one JSON object per line
+```
+
+```rust
+let checker = gamechecker::Checker::open_default()?;
+let game = checker.identify("Silpheed (USA).chd".as_ref())?;
+game.certainty      // "found" | "unsure" | "not found"
+game.id             // Some("segacd/silpheed-usa")
+game.name           // Some("Silpheed (USA)")
+game.region         // Some("USA")
+game.system         // System { id: Some("segacd"), certainty: "found", .. }
 ```
 
 ## Certainty
@@ -43,49 +43,123 @@ tie. So Silpheed is recognised even though its disc carries Double Switch's prod
   `releaseyear`, `releasemonth` ... Publisher, developer, series and genre are filled in from the game's
   other releases if those agree; dates are not, as they differ by region.
 - `based_on` is the original game of a hack that has its own name.
+- `series` and `genres` come from RetroAchievements' hubs (see Databases), when those are downloaded:
+  `["The Legend of Zelda", "Four Swords"]`, `["Role-Playing Game", "Turn-based RPG"]`. libretro's own
+  `franchise` and `genre` above are sparse.
+
+## What it reads
+
+Everything is read in-process, by pure-Rust code; no external programs.
+
+- Cartridge ROMs of every system in `src/systems.json`, with copier and emulator headers (iNES, FDS, LYNX,
+  A7800, SNES/PC Engine 512-byte) stripped and N64 byte orders normalised.
+- Discs: `.cue` (several FILEs, mixed 2048/2352-byte tracks; a sheet naming one missing file falls back to
+  the `.bin` named like it), CloneCD `.ccd`/`.img`, `.gdi`, bare `.iso`/`.bin`/`.img`, and `.chd`
+  (CD, GD-ROM, DVD), through the [`chd`](https://crates.io/crates/chd) crate. Discs dumped as 2048-byte
+  sectors get their sync, header and error-correction data rebuilt, to match Redump's raw-track hashes.
+- GameCube and Wii: `.iso`, `.rvz`, `.wia`, `.wbfs`, `.ciso`, `.gcz`, `.nfs`, through
+  [`nod`](https://crates.io/crates/nod) (feature `gamecube-wii`, on by default). RVZ/WIA files carry the
+  original disc's hashes, which are used when present; other images are hashed in full.
+- Xbox game partitions (`.xiso`): title, title ID and regions from `default.xbe`. Redump lists whole discs
+  only, so these are never more than "unsure". Nintendo 3DS `.3ds`/`.cci`: product code.
+- Archives: `.zip` and `.7z` (LZMA/LZMA2), including discs inside them.
 
 ## Artwork
 
-```python
-gamechecker.find_artwork(game)["boxart"].url   # also "title_screen", "screenshot", "logo"; None if there is none
-gamechecker.artwork(game)                      # addresses to try, best first, without using the network
-gamechecker.system_icons("snes")               # menu icons: {"system": url, "game": url}
-```
-
-The pictures are libretro's. `.release` says which release a picture belongs to, since the cover may be
-another region's. On the command line: `python3 -m gamechecker --json --art FILE`.
+`artwork(game)` gives the addresses to try, best first, without using the network; `find_artwork(game)` asks
+the server which exist; `system_icons("snes")` gives RetroArch's menu icons. The pictures are libretro's.
+Each has a `release` saying which release it belongs to, since the cover may be another region's.
+On the command line: `gamechecker --json --art FILE`.
 
 ## Databases
 
+The game database is libretro's (No-Intro, Redump, TOSEC, MAME, FBNeo); it is not part of this repository.
+Fetch it once (~54 MB download, ~210 MB on disk in `~/.cache/rom-categorize/`, or wherever `$GAMECHECKER_DB`
+points):
+
+```sh
+gamechecker --update libretro
+```
+
+Optional: RetroAchievements' list (~2 MB, half a minute; `$GAMECHECKER_RA_DB`) adds exact names for many
+hacks, and recognises translations and homebrew. It has titles only, so the region comes from the header or
+file name, and nothing in it says that a file is a translation.
+
+```sh
+gamechecker --update retroachievements
+gamechecker --sources                  # where they come from, and whether newer ones exist
+```
+
+Optional, for series and genres: RetroAchievements' hubs, the lists its members keep of each series
+("Mario", with subseries such as "Paper Mario"), genre and subgenre ("Role-Playing Game", "Turn-based
+RPG"). Which games a hub holds only comes from their v2 API, which needs a web API key: the one on the
+settings page of your RetroAchievements account. The key is kept in memory, sent only to
+api.retroachievements.org and never saved. The API allows 60 requests a minute, so this takes about 35
+minutes. Results then have `series` and `genres`, found by the game's RetroAchievements id or else by its
+title; both stay empty for games no hub lists.
+
+```sh
+gamechecker --ra-key-file ~/.ra-key --update retroachievements-hubs   # or $GAMECHECKER_RA_KEY
+```
+
+From a program: `set_retroachievements_key(key)` in every binding (`gamechecker_set_retroachievements_key`
+in C, `setRetroAchievementsKey` in Java, `SetRetroAchievementsKey` in C# and Go), then `update`.
+
+Downloads use the operating system's TLS library and certificates (feature `download`, on by default).
+
+## Building
+
+```sh
+cargo build --release
+```
+
+This makes `target/release/gamechecker`, and the library as `libgamechecker.so` (`.dylib`, `gamechecker.dll`)
+and `libgamechecker.a`. Rust 1.93 or newer. SQLite is compiled in.
+
+## Bindings
+
+All go through the C interface in [`include/gamechecker.h`](include/gamechecker.h). Results are JSON
+objects with the fields above, turned into each language's natural form.
+
+| Language | Where | Try it |
+|---|---|---|
+| C, C++ | `include/gamechecker.h`, `bindings/c/example.c` | `cc example.c -I../../include -L$LIB -lgamechecker` |
+| Python 3.6+ | `bindings/python/gamechecker.py` (ctypes) | `GAMECHECKER_LIB=$LIB/libgamechecker.so python3 test_gamechecker.py ROM...` |
+| Java 8+ | `bindings/java` (JNI, built into the library) | `javac -d out org/gamechecker/GameChecker.java Example.java && java -Dgamechecker.lib=$LIB/libgamechecker.so -cp out Example ROM...` |
+| C# | `bindings/csharp/GameChecker.cs` (P/Invoke; .NET or Mono) | `mcs Example.cs GameChecker.cs && LD_LIBRARY_PATH=$LIB mono Example.exe ROM...` |
+| Go | `bindings/go` (cgo) | `CGO_CFLAGS=-I$REPO/include CGO_LDFLAGS=-L$LIB LD_LIBRARY_PATH=$LIB go test` |
+| Lua 5.1-5.4, LuaJIT | `bindings/lua/gamechecker_lua.c` | `cc -shared -fPIC -I/usr/include/lua5.4 -I../../include gamechecker_lua.c -L$LIB -lgamechecker -o gamechecker.so` |
+
 ```python
-for s in gamechecker.sources():
-    s.id, s.url, s.path, s.installed, s.update_available()
-gamechecker.update()                    # all, or gamechecker.update("retroachievements")
-```
-
-On the command line: `--sources` and `--update all`. RetroAchievements does not say how new its list is,
-so there `update_available()` is `None`. The libretro update needs the `msgpack` package.
-
-## Setup
-
-Python 3.9+, no packages needed. `.7z` needs the `7z` program and `.chd` needs `chdman`.
-The database is libretro's (No-Intro, Redump, TOSEC, MAME, FBNeo). Fetch it once (~54 MB download, ~210 MB
-on disk in `~/.cache/rom-categorize/`, or wherever `$GAMECHECKER_DB` points):
-
-```sh
-uv run --with msgpack python -m gamechecker --update libretro
-```
-
-Optional: RetroAchievements' list (~2 MB, half a minute) adds exact names for many hacks, and recognises
-translations and homebrew. It has titles only, so the region comes from the header or file name, and
-nothing in it says that a file is a translation.
-
-```sh
-python3 -m gamechecker --update retroachievements
+import gamechecker
+with gamechecker.GameChecker() as gc:
+    game = gc.identify("Silpheed (USA).chd")
+    print(game["certainty"], game["system"]["id"], game["name"])
+    print(gc.find_artwork(game)["boxart"])
 ```
 
 ## Tests
 
 ```sh
-python3 -m unittest gamechecker.tests.test_gamechecker   # from the folder that contains gamechecker/
+cargo test        # synthetic ROMs and databases: needs neither real games nor the downloaded database
 ```
+
+## License
+
+The code is MIT-licensed; see [`LICENSE`](LICENSE). Every Rust dependency is under a permissive licence
+(MIT, Apache-2.0, BSD, Zlib or similar; `cargo tree -f '{p} {l}'` lists them). CHD images are read with the
+pure-Rust [`chd`](https://crates.io/crates/chd) crate (BSD-3-Clause), not MAME's code.
+
+## Data and credits
+
+No game data is in this repository; the databases are downloaded separately and keep their own terms.
+
+- **Game database:** [libretro-database](https://github.com/libretro/libretro-database), compiled by the
+  libretro team from the dat files of [No-Intro](https://no-intro.org), [Redump](http://redump.org),
+  [TOSEC](https://www.tosecdev.org), [MAME](https://www.mamedev.org), [FBNeo](https://github.com/finalburnneo/FBNeo)
+  and others.
+- **Hashes and titles of hacks, translations and homebrew:** [RetroAchievements](https://retroachievements.org).
+- **Hashing rules for disc start-up files** follow RetroAchievements'
+  [rcheevos](https://github.com/RetroAchievements/rcheevos).
+- **Box art, title screens, snapshots and menu icons:** [libretro-thumbnails](https://thumbnails.libretro.com)
+  and RetroArch's assets. They are linked to, not copied.

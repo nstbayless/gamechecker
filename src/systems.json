@@ -1,15 +1,4 @@
 {
-  // Rules for systems.py. Format is the one used by ai-retro's
-  // arret-debugger (backend/systems.cpp), extended with more systems.
-  //
-  //   "files": filename globs (case-insensitive) + optional magic. `magic.data`
-  //            is a regex (bytes, anchored at `magic.offset`).
-  //   "iso":   optical discs. `system` = magic in the first 16 sectors,
-  //            `files` = file inside the ISO-9660 filesystem (+ optional magic).
-  //   "cdrom": non-ISO discs: magic at `offset` of `sector` of the first
-  //            `track` (data|audio).
-  //
-  // Systems are tried in order, so more specific rules must come first.
   "systems": {
     "nes": {
       "name": "Nintendo Entertainment System",
@@ -80,6 +69,7 @@
       "name": "Nintendo GameCube",
       "files": [
         { "name": ["*.iso", "*.gcm", "*.ciso"], "magic": { "offset": 28, "data": "\\xC2\\x33\\x9F\\x3D" } },
+        { "name": ["*.ciso"], "magic": { "offset": 32796, "data": "\\xC2\\x33\\x9F\\x3D" } },
         { "name": ["*.rvz", "*.wia"], "magic": { "offset": 72, "data": "\\x00\\x00\\x00\\x01" } },
         { "name": ["*.gcz"] }
       ]
@@ -89,9 +79,21 @@
       "files": [
         { "name": ["*.iso", "*.wbfs"], "magic": { "offset": 24, "data": "\\x5D\\x1C\\x9E\\xA3" } },
         { "name": ["*.wbfs"], "magic": { "offset": 0, "data": "WBFS" } },
+        { "name": ["*.ciso"], "magic": { "offset": 32792, "data": "\\x5D\\x1C\\x9E\\xA3" } },
         { "name": ["*.rvz", "*.wia"], "magic": { "offset": 72, "data": "\\x00\\x00\\x00\\x02" } },
         { "name": ["*.wad"], "magic": { "offset": 0, "data": "\\x00\\x00\\x00[\\x20\\x40]I[sb]" } }
       ]
+    },
+    "3ds": {
+      "name": "Nintendo 3DS",
+      "files": [
+        { "name": ["*.3ds", "*.cci"], "magic": { "offset": 256, "data": "NCSD" } },
+        { "name": ["*.cia", "*.3ds", "*.cci", "*.cxi"] }
+      ]
+    },
+    "xbox": {
+      "name": "Microsoft Xbox",
+      "files": [ { "name": ["*.iso", "*.xiso"], "magic": { "offset": 65536, "data": "MICROSOFT\\*XBOX\\*MEDIA" } } ]
     },
     "32x": {
       "name": "Sega 32X",
@@ -221,10 +223,6 @@
         "system": { "offset": 0, "data": "\\x01ZZZZZ\\x01" }
       }
     },
-    // Fallback: a standard archive (MAME romset) that matched no other system.
-    // MUST stay LAST so real systems are tried first. systems.py looks
-    // *inside* archives first, so this only applies to archives whose contents
-    // matched nothing else; any such .zip/.7z is assumed to be arcade.
     "arcade": {
       "name": "Arcade (MAME romset)",
       "core": "mame",

@@ -1,6 +1,14 @@
+/target/
 *.pyc
 __pycache__/
 *.rdb
 *.sqlite
 *.sqlite.download
 *.sqlite.part
+# binding build products
+*.so
+*.dylib
+*.dll
+*.exe
+*.class
+bindings/c/example
