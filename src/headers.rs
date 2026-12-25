@@ -205,7 +205,7 @@ pub fn of_disc(sid: &str, disc: &Disc) -> Header {
 }
 
 /// PARAM.SFO: [(key, text value)].
-fn sfo(b: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn sfo(b: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !b.starts_with(b"\0PSF") || b.len() < 20 {
         return out;

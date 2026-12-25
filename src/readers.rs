@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 pub const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 const CHUNK: usize = 1 << 20;
@@ -82,6 +82,96 @@ impl Source for FileSrc {
     }
 }
 
+/// Where the bytes of a file are: on the disk, or somewhere they are only read from when needed,
+/// such as on a server, with how many there are.
+#[derive(Clone)]
+pub enum Place {
+    File(PathBuf),
+    Far(Arc<dyn Source + Send + Sync>, u64),
+}
+
+impl Place {
+    pub fn size(&self) -> u64 {
+        match self {
+            Place::File(p) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+            Place::Far(_, size) => *size,
+        }
+    }
+
+    pub fn source(&self) -> Rc<dyn Source> {
+        Rc::new(self.clone())
+    }
+
+    pub fn reader(&self) -> std::io::Result<Reader> {
+        let file = match self {
+            Place::File(p) => Some(File::open(p)?),
+            Place::Far(..) => None,
+        };
+        Ok(Reader { place: self.clone(), file, at: 0 })
+    }
+}
+
+impl Source for Place {
+    fn read_at(&self, off: u64, n: usize) -> Vec<u8> {
+        match self {
+            Place::File(p) => FileSrc(p.clone()).read_at(off, n),
+            Place::Far(s, size) => s.read_at(off, n.min(size.saturating_sub(off) as usize)),
+        }
+    }
+
+    fn chunks(&self, off: u64, n: u64, f: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
+        match self {
+            Place::File(p) => FileSrc(p.clone()).chunks(off, n, f),
+            Place::Far(s, size) => s.chunks(off, n.min(size.saturating_sub(off)), f),
+        }
+    }
+}
+
+/// A [`Place`] read like a file.
+pub struct Reader {
+    place: Place,
+    file: Option<File>,
+    at: u64,
+}
+
+impl Clone for Reader {
+    fn clone(&self) -> Reader {
+        let mut r = self.place.reader().unwrap_or(Reader { place: self.place.clone(), file: None, at: 0 });
+        let _ = r.seek(SeekFrom::Start(self.at));
+        r
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(f) = &mut self.file {
+            let n = f.read(buf)?;
+            self.at += n as u64;
+            return Ok(n);
+        }
+        let want = (buf.len() as u64).min(self.place.size().saturating_sub(self.at)) as usize;
+        let got = self.place.read_at(self.at, want);
+        if got.is_empty() && want > 0 {
+            return Err(std::io::Error::other("it could not be read"));
+        }
+        buf[..got.len()].copy_from_slice(&got);
+        self.at += got.len() as u64;
+        Ok(got.len())
+    }
+}
+
+impl Seek for Reader {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.at = match (&mut self.file, to) {
+            (Some(f), to) => f.seek(to)?,
+            (None, SeekFrom::Start(n)) => n,
+            (None, SeekFrom::Current(n)) => self.at.checked_add_signed(n).ok_or(std::io::ErrorKind::InvalidInput)?,
+            (None, SeekFrom::End(n)) => self.place.size().checked_add_signed(n).ok_or(std::io::ErrorKind::InvalidInput)?,
+        };
+        Ok(self.at)
+    }
+}
+
 // --------------------------------------------------------------------------
 // archives
 // --------------------------------------------------------------------------
@@ -95,7 +185,7 @@ pub struct Entry {
     pub name: String,
     pub size: u64,
     pub crc: Option<u32>,
-    path: PathBuf,
+    place: Place,
     kind: Kind,
     /// The longest start of the member read so far (solid 7z blocks are slow to seek in).
     prefix: RefCell<Vec<u8>>,
@@ -107,12 +197,12 @@ impl Entry {
     fn with_reader(&self, f: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>) -> std::io::Result<()> {
         match self.kind {
             Kind::Zip(i) => {
-                let mut z = zip::ZipArchive::new(BufReader::new(File::open(&self.path)?)).map_err(std::io::Error::other)?;
+                let mut z = zip::ZipArchive::new(BufReader::new(self.place.reader()?)).map_err(std::io::Error::other)?;
                 let mut m = z.by_index(i).map_err(std::io::Error::other)?;
                 f(&mut m)
             }
             Kind::SevenZ(i) => {
-                let mut z = sevenz_rust2::ArchiveReader::new(BufReader::new(File::open(&self.path)?), sevenz_rust2::Password::empty())
+                let mut z = sevenz_rust2::ArchiveReader::new(BufReader::new(self.place.reader()?), sevenz_rust2::Password::empty())
                     .map_err(std::io::Error::other)?;
                 let mut index = 0usize;
                 let mut result = Ok(());
@@ -182,7 +272,7 @@ impl Source for Entry {
 /// means decompressing all that come before it; this does it once for all of them.
 pub fn prefetch(entries: &[Rc<Entry>], n: usize) {
     let Some(first) = entries.iter().find(|e| matches!(e.kind, Kind::SevenZ(_))) else { return };
-    let Ok(file) = File::open(&first.path) else { return };
+    let Ok(file) = first.place.reader() else { return };
     let Ok(mut z) = sevenz_rust2::ArchiveReader::new(BufReader::new(file), sevenz_rust2::Password::empty()) else { return };
     let mut index = 0usize;
     let _ = z.for_each_entries(|e, r| {
@@ -204,11 +294,16 @@ pub fn prefetch(entries: &[Rc<Entry>], n: usize) {
 
 /// Members of a .zip/.7z (directories left out); None if it is not an archive that opens.
 pub fn archive_entries(path: &Path) -> Option<Vec<Rc<Entry>>> {
+    archive_entries_from(path, &Place::File(path.to_path_buf()))
+}
+
+/// The same for one that is somewhere else; `path` is only its name.
+pub fn archive_entries_from(path: &Path, place: &Place) -> Option<Vec<Rc<Entry>>> {
     let ext = ext_of(&path.to_string_lossy());
-    let entry = |name: String, size, crc, kind| Rc::new(Entry { name, size, crc, path: path.to_path_buf(), kind, prefix: RefCell::new(Vec::new()) });
+    let entry = |name: String, size, crc, kind| Rc::new(Entry { name, size, crc, place: place.clone(), kind, prefix: RefCell::new(Vec::new()) });
     match ext.as_str() {
         "zip" => {
-            let mut z = zip::ZipArchive::new(BufReader::new(File::open(path).ok()?)).ok()?;
+            let mut z = zip::ZipArchive::new(BufReader::new(place.reader().ok()?)).ok()?;
             let mut out = Vec::new();
             for i in 0..z.len() {
                 let Ok(m) = z.by_index_raw(i) else { continue };
@@ -220,7 +315,7 @@ pub fn archive_entries(path: &Path) -> Option<Vec<Rc<Entry>>> {
             Some(out)
         }
         "7z" => {
-            let a = sevenz_rust2::Archive::open(path).ok()?;
+            let a = sevenz_rust2::ArchiveReader::new(BufReader::new(place.reader().ok()?), sevenz_rust2::Password::empty()).ok()?.archive().clone();
             let mut out = Vec::new();
             for e in a.files.iter().filter(|e| !e.is_directory() && e.has_stream()) {
                 let crc = e.has_crc.then_some(e.crc as u32);
@@ -333,6 +428,8 @@ pub struct Track {
     pub pregap: u64,
     pub lba: Option<i64>,
     pub mode: String,
+    /// Its samples have their high bytes first, if it is sound.
+    pub big_endian: bool,
 }
 
 impl Track {
@@ -517,7 +614,7 @@ pub fn build_tracks<T>(specs: Vec<CueTrack<T>>, source: &dyn Fn(&T) -> Rc<dyn So
             let end = t.end.unwrap_or_else(|| size_of(file).saturating_sub(if t.ftype == "WAVE" { 44 } else { 0 }));
             n = Some(end.saturating_sub(begin) / t.stride);
         }
-        out.push(Track { kind: t.kind, src: source(file), start: t.start, stride: t.stride, frames: n, file_start: begin, pregap: t.pregap, lba, mode: t.mode.clone() });
+        out.push(Track { kind: t.kind, src: source(file), start: t.start, stride: t.stride, frames: n, file_start: begin, pregap: t.pregap, lba, mode: t.mode.clone(), big_endian: t.ftype == "MOTOROLA" });
         lba = match (lba, n) {
             (Some(l), Some(n)) => Some(l + (t.pregap + n + t.postgap) as i64),
             _ => None,
@@ -560,18 +657,18 @@ fn gd_disc(tracks: Vec<Track>) -> Disc {
 // --------------------------------------------------------------------------
 // CHD
 // --------------------------------------------------------------------------
-type ChdFile = chd::read::ChdReader<BufReader<File>>;
+type ChdFile = chd::read::ChdReader<BufReader<Reader>>;
 
 /// The logical data of a CHD (for CDs: 2448-byte frames, 2352 bytes of sector + 96 of subcode).
 pub struct ChdSrc {
-    path: PathBuf,
+    place: Place,
     size: u64,
     reader: RefCell<Option<ChdFile>>,
 }
 
 impl ChdSrc {
-    fn open(path: &Path) -> Option<ChdFile> {
-        let chd = chd::Chd::open(BufReader::new(File::open(path).ok()?), None).ok()?;
+    fn open(place: &Place) -> Option<ChdFile> {
+        let chd = chd::Chd::open(BufReader::new(place.reader().ok()?), None).ok()?;
         Some(chd::read::ChdReader::new(chd))
     }
 }
@@ -580,7 +677,7 @@ impl Source for ChdSrc {
     fn read_at(&self, off: u64, n: usize) -> Vec<u8> {
         let mut slot = self.reader.borrow_mut();
         if slot.is_none() {
-            *slot = Self::open(&self.path);
+            *slot = Self::open(&self.place);
         }
         let Some(r) = slot.as_mut() else { return Vec::new() };
         if off >= self.size || r.seek(SeekFrom::Start(off)).is_err() {
@@ -590,7 +687,7 @@ impl Source for ChdSrc {
     }
 
     fn chunks(&self, off: u64, n: u64, f: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
-        let mut r = Self::open(&self.path).ok_or_else(|| std::io::Error::other("the CHD could not be opened"))?;
+        let mut r = Self::open(&self.place).ok_or_else(|| std::io::Error::other("the CHD could not be opened"))?;
         r.seek(SeekFrom::Start(off))?;
         drain(&mut r, n.min(self.size.saturating_sub(off)), f)
     }
@@ -599,7 +696,11 @@ impl Source for ChdSrc {
 static CHD_TRACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"TRACK:(\d+) TYPE:(\S+) SUBTYPE:\S+ FRAMES:(\d+)(?: PAD:\d+)?(?: PREGAP:(\d+) PGTYPE:(\S+))?").unwrap());
 
 pub fn open_chd(path: &Path) -> Option<Disc> {
-    let mut chd = chd::Chd::open(BufReader::new(File::open(path).ok()?), None).ok()?;
+    open_chd_from(&Place::File(path.to_path_buf()))
+}
+
+pub fn open_chd_from(place: &Place) -> Option<Disc> {
+    let mut chd = chd::Chd::open(BufReader::new(place.reader().ok()?), None).ok()?;
     let (unit, size) = (chd.header().unit_bytes(), chd.header().logical_bytes());
     let mut meta = Vec::new();
     {
@@ -612,7 +713,7 @@ pub fn open_chd(path: &Path) -> Option<Disc> {
     }
     let tag = |t: &[u8; 4]| u32::from_be_bytes(*t);
     let gd = meta.iter().any(|m| m.metatag == tag(b"CHGD") || m.metatag == tag(b"CHGT"));
-    let src: Rc<dyn Source> = Rc::new(ChdSrc { path: path.to_path_buf(), size, reader: RefCell::new(None) });
+    let src: Rc<dyn Source> = Rc::new(ChdSrc { place: place.clone(), size, reader: RefCell::new(None) });
     let (mut out, mut frame, mut lba) = (Vec::new(), 0u64, 0i64);
     for m in meta.iter().filter(|m| [tag(b"CHTR"), tag(b"CHT2"), tag(b"CHGD")].contains(&m.metatag)) {
         let text = String::from_utf8_lossy(&m.value).trim_end_matches('\0').to_string();
@@ -627,7 +728,7 @@ pub fn open_chd(path: &Path) -> Option<Disc> {
         out.push(Track {
             kind: if typ == "AUDIO" { TrackKind::Audio } else { TrackKind::Data },
             src: src.clone(), start: (frame + stored) * 2448, stride: 2448, frames: Some(frames),
-            file_start: frame * 2448, pregap: pregap - stored, lba: Some(lba), mode: typ,
+            file_start: frame * 2448, pregap: pregap - stored, lba: Some(lba), mode: typ, big_endian: true,
         });
         lba += (frames + pregap - stored) as i64;
         frame += frames.div_ceil(4) * 4; // CHD pads every track to a multiple of 4 frames
@@ -637,7 +738,7 @@ pub fn open_chd(path: &Path) -> Option<Disc> {
     }
     if unit == 2048 {
         // DVD image (PS2, PSP)
-        return Some(Disc { tracks: vec![Track { kind: TrackKind::Data, src, start: 0, stride: 2048, frames: Some(size / 2048), file_start: 0, pregap: 0, lba: Some(0), mode: "DVD".into() }], main: None });
+        return Some(Disc { tracks: vec![Track { kind: TrackKind::Data, src, start: 0, stride: 2048, frames: Some(size / 2048), file_start: 0, pregap: 0, lba: Some(0), mode: "DVD".into(), big_endian: false }], main: None });
     }
     None
 }
@@ -648,10 +749,16 @@ pub fn open_chd(path: &Path) -> Option<Disc> {
 /// A disc image without a cue sheet, taken as one data track starting at LBA 0.
 pub fn bare_track(src: Rc<dyn Source>, head: &[u8], size: u64) -> Track {
     let stride = if head.len() >= 12 && head[..12] == SYNC { 2352 } else { 2048 };
-    Track { kind: TrackKind::Data, src, start: 0, stride, frames: Some(size / stride), file_start: 0, pregap: 0, lba: Some(0), mode: "MODE1".into() }
+    Track { kind: TrackKind::Data, src, start: 0, stride, frames: Some(size / stride), file_start: 0, pregap: 0, lba: Some(0), mode: "MODE1".into(), big_endian: false }
 }
 
 pub fn open_disc(path: &Path) -> Option<Disc> {
+    open_disc_from(path, &|p| Place::File(p.to_path_buf()))
+}
+
+/// The same for a disc whose files are somewhere else. Files of the right names and sizes have to be
+/// here too, but only sheets (.cue, .ccd, .gdi) need their contents.
+pub fn open_disc_from(path: &Path, place: &dyn Fn(&Path) -> Place) -> Option<Disc> {
     let base = path.parent().unwrap_or(Path::new("")).to_path_buf();
     match ext_of(&path.to_string_lossy()).as_str() {
         "cue" | "ccd" => {
@@ -659,7 +766,7 @@ pub fn open_disc(path: &Path) -> Option<Disc> {
             let specs = cue_tracks(&text, &|n| Some(resolve_ci(&base, n)));
             let missing = specs.iter().any(|t| t.file.as_ref().is_none_or(|p| !p.exists()));
             let present: Vec<_> = specs.into_iter().filter(|t| t.file.as_ref().is_some_and(|p| p.exists())).collect();
-            let mut tr = build_tracks(present, &|p: &PathBuf| Rc::new(FileSrc(p.clone())) as Rc<dyn Source>, &|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+            let mut tr = build_tracks(present, &|p: &PathBuf| place(p).source(), &|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
             if missing {
                 tr.iter_mut().for_each(|t| t.lba = None); // addresses depend on every preceding track
             }
@@ -668,19 +775,19 @@ pub fn open_disc(path: &Path) -> Option<Disc> {
         "gdi" => {
             let tr: Vec<Track> = parse_gdi(path).into_iter().filter(|t| t.file.exists()).map(|t| {
                 let size = std::fs::metadata(&t.file).map(|m| m.len()).unwrap_or(0);
-                Track { kind: t.kind, src: Rc::new(FileSrc(t.file.clone())), start: t.offset, stride: t.stride, frames: Some(size.saturating_sub(t.offset) / t.stride.max(1)), file_start: t.offset, pregap: 0, lba: Some(t.lba), mode: "MODE1".into() }
+                Track { kind: t.kind, src: place(&t.file).source(), start: t.offset, stride: t.stride, frames: Some(size.saturating_sub(t.offset) / t.stride.max(1)), file_start: t.offset, pregap: 0, lba: Some(t.lba), mode: "MODE1".into(), big_endian: false }
             }).collect();
             (!tr.is_empty()).then(|| gd_disc(tr))
         }
-        "chd" => open_chd(path),
+        "chd" => open_chd_from(&place(path)),
         _ => {
-            let src = FileSrc(path.to_path_buf());
+            let src = place(path).source();
             let head = src.read_at(0, 16);
             if head.len() < 16 {
                 return None;
             }
             let size = std::fs::metadata(path).ok()?.len();
-            Some(Disc { tracks: vec![bare_track(Rc::new(src), &head, size)], main: None })
+            Some(Disc { tracks: vec![bare_track(src, &head, size)], main: None })
         }
     }
 }

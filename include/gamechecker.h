@@ -35,7 +35,7 @@ void gamechecker_close(gamechecker *ctx);
 
 /* What a file is. The result has: path, certainty ("found", "unsure", "not found"), id,
  * system {id, name, certainty}, name, title, region, tags[], serial, matched_by[], sha1,
- * matched_bytes, based_on, database, metadata {}, series[], genres[], also_matches[], notes[]. */
+ * matched_bytes, based_on, database, metadata {}, series[], genres[], licenses[], developers[], publishers[], hubs[], hub_links[] {id, kind, name, url, badge}, also_matches[], notes[]. */
 char *gamechecker_identify_json(gamechecker *ctx, const char *path, char **err);
 gamechecker_value *gamechecker_identify(gamechecker *ctx, const char *path, char **err);
 
@@ -53,7 +53,7 @@ char *gamechecker_sources_json(const char *db, const char *ra);
 /* 1 if the server has a newer copy (or none is installed), 0 if not, -1 if it does not say or on error. */
 int gamechecker_update_available(const char *source_id, const char *db, const char *ra, char **err);
 /* Download and convert "libretro" (~54 MB download, ~210 MB index), "retroachievements",
- * "retroachievements-hubs" (series and genres; needs a key, below; ~35 minutes), or NULL for all
+ * "retroachievements-hubs" (series, genres, developers, publishers, licenses, hacks; needs a key, below; ~70 minutes), or NULL for all
  * (the hubs only if a key is set). The old copy stays until the new one is complete. 0 on success,
  * -1 on failure. */
 int gamechecker_update(const char *source_id, const char *db, const char *ra, char **err);

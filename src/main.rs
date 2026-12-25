@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: gamechecker [--json] [--exclude SUBFOLDER]... [--art] [--sources] [--update WHICH] [--ra-key-file FILE] [FILE_OR_FOLDER ...]
+const USAGE: &str = "usage: gamechecker [--json] [--exclude SUBFOLDER]... [--art] [--sources] [--update WHICH] [--ra-key-file FILE] [--write-bundle FILE] [FILE_OR_FOLDER ...]
 
 Identify game ROMs and disc images.
 
@@ -14,7 +14,9 @@ Identify game ROMs and disc images.
   --sources            list the databases and whether newer ones exist
   --update WHICH       download databases: libretro, retroachievements, retroachievements-hubs or all
   --ra-key-file FILE   RetroAchievements web API key, needed for retroachievements-hubs (series and
-                       genres); or set $GAMECHECKER_RA_KEY";
+                       genres and more); or set $GAMECHECKER_RA_KEY
+  --write-bundle FILE  write a small stand-in for the databases (~4 MiB .xz), for programs to ship
+                       with: see gamechecker::bundle";
 
 fn fail(msg: &str) -> ExitCode {
     eprintln!("gamechecker: {msg}\n{USAGE}");
@@ -23,7 +25,7 @@ fn fail(msg: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let (mut json, mut art, mut sources) = (false, false, false);
-    let (mut exclude, mut paths, mut update) = (Vec::new(), Vec::new(), None);
+    let (mut exclude, mut paths, mut update, mut bundle) = (Vec::new(), Vec::new(), None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -52,6 +54,10 @@ fn main() -> ExitCode {
                 Some(Err(e)) => return fail(&format!("cannot read the key file: {e}")),
                 None => return fail("--ra-key-file needs a file"),
             },
+            "--write-bundle" => match args.next() {
+                Some(v) => bundle = Some(PathBuf::from(v)),
+                None => return fail("--write-bundle needs a file"),
+            },
             s if s.starts_with("--") => return fail(&format!("unknown option {s}")),
             _ => paths.push(PathBuf::from(a)),
         }
@@ -68,6 +74,15 @@ fn main() -> ExitCode {
         }
         #[cfg(not(feature = "download"))]
         return fail(&format!("cannot update {which}: built without the download feature"));
+    }
+    if let Some(out) = &bundle {
+        match gamechecker::bundle::write(&db_path, &ra_path, &gamechecker::hubs::default_path(&ra_path), out) {
+            Ok(n) => eprintln!("{}: {:.1} MiB", out.display(), n as f64 / 1048576.0),
+            Err(e) => {
+                eprintln!("gamechecker: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if sources {
         for s in gamechecker::downloads::sources(&db_path, &ra_path) {
@@ -93,7 +108,7 @@ fn main() -> ExitCode {
         }
     }
     if paths.is_empty() {
-        return if update.is_some() || sources { ExitCode::SUCCESS } else { fail("no files given") };
+        return if update.is_some() || sources || bundle.is_some() { ExitCode::SUCCESS } else { fail("no files given") };
     }
     let checker = match Checker::open(&db_path, &ra_path) {
         Ok(c) => c,

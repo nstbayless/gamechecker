@@ -24,6 +24,19 @@ const MIN_HASHED: u64 = 1024;
 /// Discs without a product code: worth trying the track size.
 const NO_CODE: &[&str] = &["pce", "3do"];
 
+/// A RetroAchievements hub a game is in.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HubRef {
+    pub id: i64,
+    /// "Series", "Subgenre", "Developer", "Hacks" ...
+    pub kind: String,
+    pub name: String,
+    /// Its page on retroachievements.org.
+    pub url: String,
+    /// Its badge picture, if known.
+    pub badge: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct System {
     pub id: Option<String>,
@@ -81,6 +94,22 @@ pub struct Game {
     /// Genres and subgenres, from the same hubs: ["Role-Playing Game", "Turn-based RPG"].
     #[serde(default)]
     pub genres: Vec<String>,
+    /// Licensed property it is based on, from the same hubs: ["Disney"], ["Marvel Comics"].
+    #[serde(default)]
+    pub licenses: Vec<String>,
+    /// Developers and publishers, from the same hubs (only those listing this very game).
+    #[serde(default)]
+    pub developers: Vec<String>,
+    #[serde(default)]
+    pub publishers: Vec<String>,
+    /// Other hubs, as "kind - name": hacks ("Hacks - Super Metroid", "Hacker - Kaze Emanuar",
+    /// "Mario Hacks - Kaizo 2D"), "Homebrew - Made with GB Studio", "Fangames - Touhou",
+    /// "Unlicensed Games - Mario", "Clones - Pac-Man".
+    #[serde(default)]
+    pub hubs: Vec<String>,
+    /// Every hub above, with its page and its badge picture (96x96).
+    #[serde(default)]
+    pub hub_links: Vec<HubRef>,
     /// Other entries the evidence fits.
     pub also_matches: Vec<String>,
     pub notes: Vec<String>,
@@ -92,7 +121,7 @@ impl Game {
             path: path.into(), certainty: NOT_FOUND.into(), id: None, system: System::default(), name: None, title: None,
             region: None, tags: Vec::new(), serial: None, matched_by: Vec::new(), sha1: None, matched_bytes: 0,
             based_on: None, database: None, metadata: Map::new(), series: Vec::new(), genres: Vec::new(),
-            also_matches: Vec::new(), notes: Vec::new(),
+            licenses: Vec::new(), developers: Vec::new(), publishers: Vec::new(), hubs: Vec::new(), hub_links: Vec::new(), also_matches: Vec::new(), notes: Vec::new(),
         }
     }
 }
@@ -115,6 +144,8 @@ struct File {
     partial: Option<(Hashes, Vec<Record>, String)>,
     sha1: Option<String>,
     ra: Option<ra::Entry>,
+    /// Only its start and end are there, so hashes of all of it say nothing.
+    part: bool,
     header: OnceCell<Header>,
     #[cfg(feature = "gamecube-wii")]
     nod: OnceCell<Option<std::cell::RefCell<nod::Disc>>>,
@@ -132,7 +163,7 @@ impl File {
             .filter(|&n| stem.is_char_boundary(n) && stem[n..].eq_ignore_ascii_case(x)).map(|n| stem[..n].to_string())).unwrap_or(stem);
         let mut f = File {
             path: path.to_path_buf(), path_str, name, stem, ext, size, entries: None, disc: None, rom: None, system: None,
-            member: None, strength: 0, notes: Vec::new(), partial: None, sha1: None, ra: None, header: OnceCell::new(),
+            member: None, strength: 0, notes: Vec::new(), partial: None, sha1: None, ra: None, part: false, header: OnceCell::new(),
             #[cfg(feature = "gamecube-wii")]
             nod: OnceCell::new(),
         };
@@ -346,7 +377,18 @@ impl File {
 
 /// Identify one file. Fails only if it cannot be read at all.
 pub fn identify(path: &Path, db: &Database, ra: &RetroAchievements) -> std::io::Result<Game> {
+    identify_as(path, db, ra, false)
+}
+
+/// The same for a file (or a disc's files) of the right size and name, but of which only the start
+/// and the end are there, and zeros between.
+pub fn identify_part(path: &Path, db: &Database, ra: &RetroAchievements) -> std::io::Result<Game> {
+    identify_as(path, db, ra, true)
+}
+
+fn identify_as(path: &Path, db: &Database, ra: &RetroAchievements, part: bool) -> std::io::Result<Game> {
     let mut f = File::open(path)?;
+    f.part = part;
     let mut game = by_contents(&mut f, db, ra);
     if let Some(g) = game.as_mut() {
         fill_gaps(g, db);
@@ -373,6 +415,13 @@ pub fn identify(path: &Path, db: &Database, ra: &RetroAchievements) -> std::io::
     if let Some(e) = &f.ra {
         game.metadata.insert("retroachievements_id".into(), Value::from(e.id));
     }
+    let adapter = match f.system.as_deref() {
+        Some("segacd") => f.header().code.as_ref().and_then(|c| crate::multitap::of_code(c)),
+        _ => f.rom.as_ref().and_then(|rom| crate::multitap::of_rom(rom, &f.rom_ext())),
+    };
+    if let Some(adapter) = adapter {
+        game.metadata.insert("multitap".into(), adapter.into());
+    }
     let mut notes = std::mem::take(&mut f.notes);
     notes.append(&mut game.notes);
     game.notes = notes;
@@ -394,6 +443,9 @@ fn by_contents(f: &mut File, db: &Database, ra: &RetroAchievements) -> Option<Ga
     }
     f.partial = None;
     f.sha1 = None;
+    if f.part {
+        return None;
+    }
     for job in f.jobs(db) {
         let Some(h) = f.run(job) else { continue };
         f.sha1 = Some(hashing::hex(&h.sha1));
@@ -430,7 +482,7 @@ fn by_contents(f: &mut File, db: &Database, ra: &RetroAchievements) -> Option<Ga
 }
 
 fn achievements(f: &File, ra: &RetroAchievements) -> Option<ra::Entry> {
-    if let Some(rom) = &f.rom {
+    if let Some(rom) = f.rom.as_ref().filter(|_| !f.part) {
         let ours = hashing::of_rom(rom, &f.rom_ext()).into_iter().filter(|h| h.size >= MIN_HASHED).map(|h| (h.md5, h.label, h.size));
         for (md5, what, size) in ours.chain(ra::rom_hashes(rom)) {
             if let Some(hit) = ra.lookup(&md5, &what, size, true) {

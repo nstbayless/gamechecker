@@ -37,7 +37,7 @@ pub fn sources(db: &Path, ra: &Path) -> Vec<Source> {
             installed: mtime(ra),
         },
         Source {
-            id: "retroachievements-hubs".into(), name: "RetroAchievements hubs (series and genres)".into(), url: hubs::API_URL.into(),
+            id: "retroachievements-hubs".into(), name: "RetroAchievements hubs (series, genres, developers, publishers, licenses, hacks)".into(), url: hubs::API_URL.into(),
             homepage: "https://retroachievements.org".into(), path: hubs::default_path(ra), required: false, needs_key: true,
             installed: mtime(&hubs::default_path(ra)),
         },
@@ -96,7 +96,7 @@ pub fn update(source: Option<&str>, db: &Path, ra: &Path, log: &mut dyn FnMut(&s
         })?;
         log(&format!("{n} RetroAchievements hubs"));
     } else if source.is_none() {
-        log("RetroAchievements hubs (series and genres) left out: no RetroAchievements API key is set");
+        log("RetroAchievements hubs (series, genres, developers, publishers, licenses, hacks) left out: no RetroAchievements API key is set");
     }
     Ok(())
 }

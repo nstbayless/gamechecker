@@ -6,12 +6,16 @@
 //! println!("{} {:?} {:?}", game.certainty, game.system.id, game.name);
 //! ```
 pub mod art;
+pub mod bundle;
+pub mod contents;
 pub mod database;
 pub mod downloads;
 pub mod hashing;
 pub mod headers;
 pub mod hubs;
 pub mod identify;
+pub mod inspect;
+pub mod multitap;
 pub mod names;
 pub mod readers;
 pub mod retroachievements;
@@ -22,7 +26,7 @@ mod ffi;
 mod jni;
 
 pub use art::Art;
-pub use identify::{Game, System, FOUND, NOT_FOUND, UNSURE};
+pub use identify::{Game, HubRef, System, FOUND, NOT_FOUND, UNSURE};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -70,7 +74,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Set the RetroAchievements web API key (from the settings page of a RetroAchievements account)
-/// for this process. Only downloading the hubs, which give series and genres, needs it. None or ""
+/// for this process. Only downloading the hubs, which give series, genres, developers and the like, needs it. None or ""
 /// forgets it; $GAMECHECKER_RA_KEY is used when none is set. It is never written to disk.
 pub fn set_retroachievements_key(key: Option<&str>) {
     hubs::set_key(key)
@@ -92,11 +96,16 @@ pub struct Checker {
 
 impl Checker {
     /// `db`: libretro's index (required); `ra`: RetroAchievements' list (used if present; its
-    /// hubs, for series and genres, are looked for next to it).
+    /// hubs, for series, genres and the like, are looked for next to it).
     pub fn open(db: &Path, ra: &Path) -> Result<Checker> {
+        Self::open_with_hubs(db, ra, &hubs::default_path(ra))
+    }
+
+    /// As [`open`](Self::open), with the hubs somewhere else.
+    pub fn open_with_hubs(db: &Path, ra: &Path, hubs: &Path) -> Result<Checker> {
         Ok(Checker {
             db: database::Database::open(db)?, ra: retroachievements::RetroAchievements::open(ra),
-            hubs: hubs::Hubs::open(&hubs::default_path(ra)), db_path: db.into(), ra_path: ra.into(),
+            hubs: hubs::Hubs::open(hubs), db_path: db.into(), ra_path: ra.into(),
         })
     }
 
@@ -107,6 +116,13 @@ impl Checker {
 
     pub fn identify(&self, path: &Path) -> Result<Game> {
         let mut game = identify::identify(path, &self.db, &self.ra).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))))?;
+        self.hubs.annotate(&mut game);
+        Ok(game)
+    }
+
+    /// For a file of which only the start and the end are there: see [`identify::identify_part`].
+    pub fn identify_part(&self, path: &Path) -> Result<Game> {
+        let mut game = identify::identify_part(path, &self.db, &self.ra)?;
         self.hubs.annotate(&mut game);
         Ok(game)
     }

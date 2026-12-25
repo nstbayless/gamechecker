@@ -101,6 +101,12 @@ pub fn by_file(name: &str, read: &mut dyn FnMut(usize) -> Vec<u8>) -> (Option<St
     }
 }
 
+/// Does the name of a file allow for it to be a game, whatever is in it?
+pub fn could_be_game(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
+    SYSTEMS.iter().filter(|s| s.id != "arcade").flat_map(|s| &s.files).any(|r| r.globs.iter().any(|g| glob(g.as_bytes(), base.as_bytes())))
+}
+
 /// Systems whose header is recognisable, but not at one fixed offset.
 fn self_check(sid: &str, read: &mut dyn FnMut(usize) -> Vec<u8>) -> bool {
     match sid {
@@ -140,6 +146,7 @@ mod tests {
     fn globs() {
         assert!(super::glob(b"*.nes", b"zelda # nes.nes"));
         assert!(!super::glob(b"*.nes", b"zelda.nes.bak"));
+        assert!(super::could_be_game("a/Sonic.MD") && !super::could_be_game("film.mkv"));
         assert_eq!(super::name_of("snes"), "Super Nintendo");
         assert_eq!(super::SYSTEMS.first().map(|s| s.id.as_str()), Some("nes"));
     }

@@ -48,8 +48,22 @@ type Game struct {
 	Metadata     map[string]interface{} `json:"metadata"`
 	Series       []string               `json:"series"`
 	Genres       []string               `json:"genres"`
+	Licenses     []string               `json:"licenses"`
+	Developers   []string               `json:"developers"`
+	Publishers   []string               `json:"publishers"`
+	Hubs         []string               `json:"hubs"`
+	HubLinks     []HubRef               `json:"hub_links"`
 	AlsoMatches  []string               `json:"also_matches"`
 	Notes        []string               `json:"notes"`
+}
+
+// HubRef is a RetroAchievements hub a game is in: its page, and its badge picture if known.
+type HubRef struct {
+	ID    int64   `json:"id"`
+	Kind  string  `json:"kind"`
+	Name  string  `json:"name"`
+	URL   string  `json:"url"`
+	Badge *string `json:"badge"`
 }
 
 // Art is a picture's address and the release it is filed under.
@@ -215,7 +229,7 @@ func Sources(db, ra string) ([]Source, error) {
 }
 
 // Update downloads and converts "libretro", "retroachievements", "retroachievements-hubs"
-// (series and genres; needs SetRetroAchievementsKey), or all (""; the hubs only if a key is set).
+// (series, genres, developers ...; needs SetRetroAchievementsKey), or all (""; the hubs only if a key is set).
 func Update(sourceID, db, ra string) error {
 	s, cdb, cra := cstr(sourceID), cstr(db), cstr(ra)
 	defer free(s)

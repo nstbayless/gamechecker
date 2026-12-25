@@ -21,7 +21,7 @@ pub const CONSOLES: &[(u32, &str)] = &[
     (81, "fds"),
 ];
 const CART_MAX: usize = 64 << 20; // rcheevos hashes no more than this of a cartridge
-const SCHEMA: &str = "CREATE TABLE game(id INTEGER PRIMARY KEY, console INTEGER, title TEXT);
+pub(crate) const SCHEMA: &str = "CREATE TABLE game(id INTEGER PRIMARY KEY, console INTEGER, title TEXT);
                       CREATE TABLE hash(md5 BLOB PRIMARY KEY, game INTEGER) WITHOUT ROWID;";
 
 pub fn default_path() -> PathBuf {

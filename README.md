@@ -42,10 +42,21 @@ tie. So Silpheed is recognised even though its disc carries Double Switch's prod
 - `metadata` is whatever the database has: `publisher`, `developer`, `franchise` (the series), `genre`,
   `releaseyear`, `releasemonth` ... Publisher, developer, series and genre are filled in from the game's
   other releases if those agree; dates are not, as they differ by region.
+  `multitap` is this repository's own: what a NES, Mega Drive, Mega-CD or 32X game for more than two players
+  expects its gamepads to be plugged into: `fourscore`, `famicom`, `teamplayer1`, `teamplayer2` (the port the
+  Team Player goes in), `teamplayer` (port unknown), `4wayplay` or `jcart`. The list is [`src/multitap.tsv`](src/multitap.tsv); other systems had only
+  one kind of adapter. `multitap::of_file(path)` looks a file up there without any database.
 - `based_on` is the original game of a hack that has its own name.
 - `series` and `genres` come from RetroAchievements' hubs (see Databases), when those are downloaded:
   `["The Legend of Zelda", "Four Swords"]`, `["Role-Playing Game", "Turn-based RPG"]`. libretro's own
   `franchise` and `genre` above are sparse.
+- `licenses`, `developers` and `publishers` come from the same hubs: `["Disney"]`, `["Capcom"]`.
+  Developers and publishers are only taken from hubs listing this very game, as ports differ.
+- `hubs` has the other hubs it is in, as "kind - name": hacks (`"Hacks - Super Metroid"`,
+  `"Hacker - Kaze Emanuar"`, `"Mario Hacks - Kaizo 2D"`), homebrew (`"Homebrew - Made with GB
+  Studio"`), `"Fangames - Touhou"`, `"Unlicensed Games - Mario"`, `"Clones - Pac-Man"`.
+- `hub_links` lists each of those hubs as `{id, kind, name, url, badge}`: `url` is its page on
+  retroachievements.org, `badge` its 96x96 picture (null if it has none of its own).
 
 ## What it reads
 
@@ -63,6 +74,14 @@ Everything is read in-process, by pure-Rust code; no external programs.
 - Xbox game partitions (`.xiso`): title, title ID and regions from `default.xbe`. Redump lists whole discs
   only, so these are never more than "unsure". Nintendo 3DS `.3ds`/`.cci`: product code.
 - Archives: `.zip` and `.7z` (LZMA/LZMA2), including discs inside them.
+
+## Looking inside
+
+`inspect::rom(system, ext, source, size)` and `inspect::disc(system, disc)` give the fields of a header by name
+(iNES/NES 2.0, FDS, Game Boy, GBA, DS, 3DS, N64, SNES, Virtual Boy, Pokémon mini, Sega, Lynx, 7800, Neo Geo
+Pocket, WonderSwan, GameCube/Wii, Xbox, and discs' system areas), `inspect::volume(track)` those of an ISO 9660 volume.
+`contents::Contents` lists the tracks of a disc and the files in them (ISO 9660, XDVDFS, Opera; GameCube and Wii with
+the feature `gamecube-wii-files`), and reads only the parts that are asked for.
 
 ## Artwork
 
@@ -92,11 +111,12 @@ gamechecker --sources                  # where they come from, and whether newer
 
 Optional, for series and genres: RetroAchievements' hubs, the lists its members keep of each series
 ("Mario", with subseries such as "Paper Mario"), genre and subgenre ("Role-Playing Game", "Turn-based
-RPG"). Which games a hub holds only comes from their v2 API, which needs a web API key: the one on the
+RPG"), license, developer and publisher, and of hacks, homebrew, fan games, unlicensed games and
+clones. Which games a hub holds only comes from their v2 API, which needs a web API key: the one on the
 settings page of your RetroAchievements account. The key is kept in memory, sent only to
-api.retroachievements.org and never saved. The API allows 60 requests a minute, so this takes about 35
-minutes. Results then have `series` and `genres`, found by the game's RetroAchievements id or else by its
-title; both stay empty for games no hub lists.
+api.retroachievements.org and never saved. The API allows 60 requests a minute, so this takes about 70
+minutes. Results then have `series`, `genres` and the fields after them, found by the game's
+RetroAchievements id or else by its title; they stay empty for games no hub lists.
 
 ```sh
 gamechecker --ra-key-file ~/.ra-key --update retroachievements-hubs   # or $GAMECHECKER_RA_KEY
@@ -106,6 +126,11 @@ From a program: `set_retroachievements_key(key)` in every binding (`gamechecker_
 in C, `setRetroAchievementsKey` in Java, `SetRetroAchievementsKey` in C# and Go), then `update`.
 
 Downloads use the operating system's TLS library and certificates (feature `download`, on by default).
+
+A program can ship a small stand-in for all three, for when they have not been or cannot be
+downloaded: `gamechecker --write-bundle FILE` writes one (about 4 MB of xz) from the downloaded copies,
+and `bundle::unpack` turns it back into the three databases. It has every console game libretro lists,
+but by CRC32 and size alone, with a few of its details, and no arcade sets.
 
 ## Building
 
@@ -152,12 +177,16 @@ pure-Rust [`chd`](https://crates.io/crates/chd) crate (BSD-3-Clause), not MAME's
 
 ## Data and credits
 
-No game data is in this repository; the databases are downloaded separately and keep their own terms.
+Apart from the short list of multitap games, no game data is in this repository; the databases are downloaded
+separately and keep their own terms.
 
 - **Game database:** [libretro-database](https://github.com/libretro/libretro-database), compiled by the
   libretro team from the dat files of [No-Intro](https://no-intro.org), [Redump](http://redump.org),
   [TOSEC](https://www.tosecdev.org), [MAME](https://www.mamedev.org), [FBNeo](https://github.com/finalburnneo/FBNeo)
   and others.
+- **Multitap games:** compiled from the lists in [FCEUmm](https://github.com/libretro/libretro-fceumm),
+  [Nestopia UE](https://github.com/0ldsk00l/nestopia), FBNeo and [CabinetOS](https://github.com/MMagTech/cabinetos/pull/804),
+  and from [darksakul's list](https://misterfpga.org/viewtopic.php?t=2673) on the MiSTer FPGA forum.
 - **Hashes and titles of hacks, translations and homebrew:** [RetroAchievements](https://retroachievements.org).
 - **Hashing rules for disc start-up files** follow RetroAchievements'
   [rcheevos](https://github.com/RetroAchievements/rcheevos).
