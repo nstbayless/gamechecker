@@ -116,6 +116,11 @@ pub struct Game {
 }
 
 impl Game {
+    /// Does anything in the file say which game it is, and not only its name or size?
+    pub fn is_by_contents(&self) -> bool {
+        self.matched_by.iter().any(|m| !m.starts_with("file name") && !m.starts_with("size of"))
+    }
+
     fn new(path: &str) -> Game {
         Game {
             path: path.into(), certainty: NOT_FOUND.into(), id: None, system: System::default(), name: None, title: None,
@@ -152,7 +157,8 @@ struct File {
 }
 
 impl File {
-    fn open(path: &Path) -> std::io::Result<File> {
+    /// `quick`: only the ends of a file that is not in an archive are read, with zeros between.
+    fn open(path: &Path, quick: bool) -> std::io::Result<File> {
         let size = std::fs::metadata(path)?.len();
         let path_str = path.to_string_lossy().into_owned();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -170,7 +176,7 @@ impl File {
         if f.ext == "zip" || f.ext == "7z" {
             f.open_archive();
         } else {
-            f.open_plain()?;
+            f.open_plain(quick)?;
         }
         Ok(f)
     }
@@ -208,7 +214,7 @@ impl File {
         }
     }
 
-    fn open_plain(&mut self) -> std::io::Result<()> {
+    fn open_plain(&mut self, quick: bool) -> std::io::Result<()> {
         let path = self.path.clone();
         let (sid, strength) = systems::by_file(&self.path_str, &mut |n| FileSrc(path.clone()).read_at(0, n));
         (self.system, self.strength) = (sid, strength);
@@ -217,7 +223,16 @@ impl File {
         }
         // GameCube/Wii images, however small, are read as discs (they may be compressed)
         if !readers::SHEET_EXTS.contains(&self.ext.as_str()) && self.size <= CART_MAX && !self.is_gc_wii() {
-            self.rom = Some(std::fs::read(&self.path)?);
+            let (head, tail) = QUICK;
+            self.rom = Some(if quick && self.size > head + tail {
+                let source = FileSrc(self.path.clone());
+                let mut rom = source.read_at(0, head as usize);
+                rom.resize((self.size - tail) as usize, 0);
+                rom.extend(source.read_at(self.size - tail, tail as usize));
+                rom
+            } else {
+                std::fs::read(&self.path)?
+            });
         }
         Ok(())
     }
@@ -377,17 +392,28 @@ impl File {
 
 /// Identify one file. Fails only if it cannot be read at all.
 pub fn identify(path: &Path, db: &Database, ra: &RetroAchievements) -> std::io::Result<Game> {
-    identify_as(path, db, ra, false)
+    identify_as(path, db, ra, false, false)
+}
+
+/// How much [`identify_quick`] reads of the start and of the end of a cartridge. All headers that say
+/// which game it is are in there.
+pub const QUICK: (u64, u64) = (66 << 10, 1 << 10);
+
+/// Without reading all of the file: by what its header, its name and its size say. That is never more
+/// than "unsure", except for archives, which list their files' checksums. A header that names the game
+/// is not in every format: see [`Game::is_by_contents`].
+pub fn identify_quick(path: &Path, db: &Database, ra: &RetroAchievements) -> std::io::Result<Game> {
+    identify_as(path, db, ra, true, true)
 }
 
 /// The same for a file (or a disc's files) of the right size and name, but of which only the start
 /// and the end are there, and zeros between.
 pub fn identify_part(path: &Path, db: &Database, ra: &RetroAchievements) -> std::io::Result<Game> {
-    identify_as(path, db, ra, true)
+    identify_as(path, db, ra, true, false)
 }
 
-fn identify_as(path: &Path, db: &Database, ra: &RetroAchievements, part: bool) -> std::io::Result<Game> {
-    let mut f = File::open(path)?;
+fn identify_as(path: &Path, db: &Database, ra: &RetroAchievements, part: bool, quick: bool) -> std::io::Result<Game> {
+    let mut f = File::open(path, quick)?;
     f.part = part;
     let mut game = by_contents(&mut f, db, ra);
     if let Some(g) = game.as_mut() {

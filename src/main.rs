@@ -4,11 +4,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: gamechecker [--json] [--exclude SUBFOLDER]... [--art] [--sources] [--update WHICH] [--ra-key-file FILE] [--write-bundle FILE] [FILE_OR_FOLDER ...]
+const USAGE: &str = "usage: gamechecker [--json] [--quick] [--exclude SUBFOLDER]... [--art] [--sources] [--update WHICH] [--ra-key-file FILE] [--write-bundle FILE] [FILE_OR_FOLDER ...]
 
 Identify game ROMs and disc images.
 
   --json               full results, one JSON object per line
+  --quick              by header, name and size, without reading whole files; never certain
   --exclude SUBFOLDER  skip (repeatable)
   --art                also look up where its pictures are (needs --json and network)
   --sources            list the databases and whether newer ones exist
@@ -24,12 +25,13 @@ fn fail(msg: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let (mut json, mut art, mut sources) = (false, false, false);
+    let (mut json, mut quick, mut art, mut sources) = (false, false, false, false);
     let (mut exclude, mut paths, mut update, mut bundle) = (Vec::new(), Vec::new(), None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => json = true,
+            "--quick" => quick = true,
             "--art" => art = true,
             "--sources" => sources = true,
             "-h" | "--help" => {
@@ -122,7 +124,7 @@ fn main() -> ExitCode {
     for top in &paths {
         let files: Vec<PathBuf> = if top.is_dir() { readers::walk_roms(top, &exclude).into_iter().map(|r| top.join(r)).collect() } else { vec![top.clone()] };
         for path in files {
-            let game = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checker.identify(&path))) {
+            let game = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if quick { checker.identify_quick(&path) } else { checker.identify(&path) })) {
                 Ok(Ok(g)) => g,
                 Ok(Err(e)) => {
                     eprintln!("{e}");

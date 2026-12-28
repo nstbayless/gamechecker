@@ -6,6 +6,7 @@ A Rust library with a command-line tool, a C interface, and bindings for Python,
 ```sh
 gamechecker FILE_OR_FOLDER...          # one line per game
 gamechecker --json FILE_OR_FOLDER...   # full results, one JSON object per line
+gamechecker --quick FILE_OR_FOLDER...  # by header, name and size, without reading whole files
 ```
 
 ```rust
@@ -17,6 +18,9 @@ game.name           // Some("Silpheed (USA)")
 game.region         // Some("USA")
 game.system         // System { id: Some("segacd"), certainty: "found", .. }
 ```
+
+`identify_quick` reads only the start and the end of a file. Its result is at most `unsure`, except for
+archives, which list the checksums of what is in them.
 
 ## Certainty
 

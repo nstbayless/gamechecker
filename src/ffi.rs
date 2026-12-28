@@ -136,6 +136,11 @@ impl Context {
         self.with(|c| Ok(serde_json::to_value(c.identify(&path)?)?))
     }
 
+    fn identify_quick(&self, path: Option<PathBuf>) -> crate::Result<Value> {
+        let path = path.ok_or_else(|| crate::Error::Other("no path given".into()))?;
+        self.with(|c| Ok(serde_json::to_value(c.identify_quick(&path)?)?))
+    }
+
     pub(crate) fn artwork(&self, game: &str) -> crate::Result<Value> {
         let g: Game = serde_json::from_str(game)?;
         self.with(|c| Ok(artwork_value(c.artwork(&g))))
@@ -192,6 +197,12 @@ fn value_out(err: *mut *mut c_char, f: impl FnOnce() -> crate::Result<Value>) ->
 #[no_mangle]
 pub extern "C" fn gamechecker_identify_json(ctx: *const Context, path: *const c_char, err: *mut *mut c_char) -> *mut c_char {
     json_out(err, || ctx_ref(ctx)?.identify(path_arg(path)))
+}
+
+/// The same by its header, name and size only. Free with gamechecker_string_free.
+#[no_mangle]
+pub extern "C" fn gamechecker_identify_quick_json(ctx: *const Context, path: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    json_out(err, || ctx_ref(ctx)?.identify_quick(path_arg(path)))
 }
 
 /// The result for one file as a value tree. Free with gamechecker_value_free.

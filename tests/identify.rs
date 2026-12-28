@@ -626,3 +626,26 @@ fn series_and_genres_from_hubs() {
     let s = t.checker().sources();
     assert!(s.iter().any(|s| s.id == "retroachievements-hubs" && s.needs_key && s.installed.is_some()));
 }
+
+#[test]
+fn quick_goes_by_the_header() {
+    let mut t = T::new();
+    let mut big = gba();
+    big.resize(300_000, 7);
+    t.list(GBA, Some("Kirby (USA)"), Entry { data: Some(&big), serial: Some("A7KE"), ..Default::default() });
+    let path = t.dir.join("x.gba");
+    let quick = |data: &[u8]| {
+        std::fs::write(&path, data).unwrap();
+        t.checker().identify_quick(&path).unwrap()
+    };
+    let g = quick(&big);
+    assert_eq!((g.certainty.as_str(), g.name.clone(), g.matched_bytes, g.is_by_contents()), ("unsure", s("Kirby (USA)"), 0, true));
+    // What it did not read makes no difference.
+    let mut other = big.clone();
+    other[200_000] ^= 1;
+    assert_eq!(quick(&other).name, g.name);
+    // Without a header there is only the file's name.
+    let blank = vec![0u8; 300_000];
+    assert!(!quick(&blank).is_by_contents());
+    assert_eq!(t.identify("x.gba", &big).certainty, "found");
+}

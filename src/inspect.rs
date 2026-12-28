@@ -727,28 +727,111 @@ fn ws(f: &mut Fields, h: &[u8], size_of_file: u64, src: &dyn Source) {
     f.add(mark!("Entry point"), hex(&h[..5]));
 }
 
+/// A channel, a WiiWare or Virtual Console game, or downloadable content, as installed on a Wii. Layout as
+/// in Dolphin (VolumeWad.cpp, Formats.h): certificates, ticket, TMD, contents and a banner, each
+/// from a multiple of 64. Only the contents are encrypted.
 fn wad(f: &mut Fields, at: At) {
     let h = at(0, 32);
     if h.len() < 32 || be(&h, 0, 4) != 32 {
         return;
     }
     let round = |n: u64| n.div_ceil(64) * 64;
-    let (certs, ticket, _, data) = (be(&h, 8, 4), be(&h, 16, 4), be(&h, 20, 4), be(&h, 24, 4));
+    let [certs, ticket, tmd, data, banner] = [8, 16, 20, 24, 28].map(|i| be(&h, i, 4));
+    let ticket_at = 64 + round(certs);
+    let tmd_at = ticket_at + round(ticket);
+    let data_at = tmd_at + round(tmd);
+    let b = at(data_at + round(data), banner.min(0x700) as usize);
+    // The name comes first, though it is the last in the file.
+    wad_names(f, &b);
     f.add(mark!("Format"), format!("WAD, type {}", words(&h[4..6])));
-    let t = at(64 + round(certs) + round(ticket), 0x1E4);
+    let t = at(tmd_at, 0x1E4 + 36 * 512);
     let id = part(&t, 0x18C, 8);
-    if id.len() == 8 {
+    if id.len() == 8 && t.len() >= 0x1E4 {
         f.hex(mark!("Title id"), be(id, 0, 8), 16);
         product(f, &id[4..8]);
         f.add(mark!("Kind"), match be(id, 0, 4) { 1 => "system", 0x10000 => "disc game", 0x10001 => "channel", 0x10002 => "system channel", 0x10004 => "disc-installed game", 0x10005 => "downloadable content", 0x10008 => "hidden channel", _ => "" });
         f.add(mark!("Maker"), made_by(part(&t, 0x198, 2)));
-        f.add(mark!("Required IOS"), if be(&t, 0x184, 4) == 1 { format!("IOS{}", be(&t, 0x188, 4)) } else { String::new() });
-        f.add(mark!("Region"), if nintendo_region(&id[4..8]).is_none() { ["Japan", "USA", "Europe", "none", "Korea"].get(be(&t, 0x19C, 2) as usize).copied().unwrap_or("") } else { "" });
+        let region = be(&t, 0x19C, 2) as usize;
+        f.add(mark!("Region lock"), ["Japan", "USA", "Europe", "none", "Korea"].get(region).copied().unwrap_or(""));
+        f.add(mark!("Age rating"), wii_rating(id[7], region, part(&t, 0x19E, 16)));
         f.add(mark!("Version"), be(&t, 0x1DC, 2).to_string());
-        f.add(mark!("Contents"), be(&t, 0x1DE, 2).to_string());
+        f.add(mark!("Required IOS"), if be(&t, 0x184, 4) == 1 { format!("IOS{}", be(&t, 0x188, 4)) } else { String::new() });
+        f.add(mark!("Console"), if t[0x183] == 1 { "Wii U (vWii)" } else { "Wii" });
+        let access = be(&t, 0x1D8, 4);
+        f.add(mark!("Hardware access"), [(1, "all hardware"), (2, "DVD video")].iter().filter(|a| access & a.0 != 0).map(|a| a.1).collect::<Vec<_>>().join(", "));
+        let contents: Vec<&[u8]> = part(&t, 0x1E4, 36 * be(&t, 0x1DE, 2) as usize).chunks_exact(36).collect();
+        let of_type = |bit: u64| contents.iter().filter(|c| be(c, 6, 2) & bit != 0).count();
+        let kinds: Vec<String> = [(of_type(0x8000), "shared"), (of_type(0x4000), "optional")].iter().filter(|k| k.0 > 0).map(|k| format!("{} {}", k.0, k.1)).collect();
+        let count = be(&t, 0x1DE, 2);
+        f.add(mark!("Contents"), if kinds.is_empty() { count.to_string() } else { format!("{count} ({})", kinds.join(", ")) });
+        f.add(mark!("Installed size"), size(contents.iter().map(|c| be(c, 8, 8)).fold(0, u64::saturating_add)));
+        f.add(mark!("Boot content"), be(&t, 0x1E0, 2).to_string());
+        f.add(mark!("TMD signature"), signature(&t));
+    }
+    let k = at(ticket_at, 0x2A4);
+    if k.len() == 0x2A4 {
+        f.add(mark!("Ticket signature"), signature(&k));
+        f.hex(mark!("Ticket id"), be(&k, 0x1D0, 8), 16);
+        f.add(mark!("Bound to console"), match be(&k, 0x1D8, 4) { 0 => "no".into(), id => format!("0x{id:08X}") });
+        // Eight limits. Type 1 is in seconds, 4 how often it can be started.
+        let limits = part(&k, 0x264, 64).chunks_exact(8).filter_map(|l| match be(l, 0, 4) { 1 => Some(format!("{} min", be(l, 4, 4) / 60)), 4 => Some(format!("{} launches", be(l, 4, 4))), _ => None });
+        f.add(mark!("Trial limit"), limits.collect::<Vec<_>>().join(", "));
     }
     f.add(mark!("Certificates"), size(certs));
     f.add(mark!("Data"), size(data));
+}
+
+/// From the start of a WAD's banner: a channel's has names in ten languages, that of downloadable content one
+fn wad_names(f: &mut Fields, b: &[u8]) {
+    let text = |b: &[u8]| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])).collect();
+        // Two lines, with a zero or a line feed between
+        String::from_utf16_lossy(&units).split(['\0', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+    };
+    if part(b, 0x80, 4) == b"IMET" {
+        const LANGUAGES: [&str; 10] = [
+            mark!("Title (Japanese)"), mark!("Title (English)"), mark!("Title (German)"), mark!("Title (French)"), mark!("Title (Spanish)"), mark!("Title (Italian)"), mark!("Title (Dutch)"),
+            mark!("Title (Simplified Chinese)"), mark!("Title (Traditional Chinese)"), mark!("Title (Korean)"),
+        ];
+        let names: Vec<String> = (0..10).map(|i| text(part(b, 0x9C + 84 * i, 84))).collect();
+        let main = [1, 0].iter().map(|i| &names[*i]).chain(&names).find(|n| !n.is_empty()).cloned().unwrap_or_default();
+        f.add(mark!("Title"), main.clone());
+        for (name, language) in names.into_iter().zip(LANGUAGES).filter(|n| n.0 != main) {
+            f.add(language, name);
+        }
+        f.text(mark!("Build"), part(b, 0, 0x40));
+        f.add(mark!("Icon"), size(be(b, 0x8C, 4)));
+        f.add(mark!("Banner"), size(be(b, 0x90, 4)));
+        f.add(mark!("Banner sound"), size(be(b, 0x94, 4)));
+    } else if let Some(from) = [0x40, 0].into_iter().find(|i| part(b, *i, 4) == b"WIBN") {
+        f.add(mark!("Title"), text(part(b, from + 0x20, 64)));
+        f.add(mark!("Description"), text(part(b, from + 0x60, 64)));
+        if from > 0 {
+            f.text(mark!("Build"), part(b, 0, 0x40));
+        }
+    }
+}
+
+/// Of the sixteen boards' ages, that of the one where it was sold. The top bit: not rated
+fn wii_rating(country: u8, region: usize, ratings: &[u8]) -> String {
+    let (at, board) = match (country, region) {
+        (b'D', _) => (3, "USK"),
+        (_, 0) => (0, "CERO"),
+        (_, 1) => (1, "ESRB"),
+        (_, 2) => (4, "PEGI"),
+        (_, 4) => (9, "GRB"),
+        _ => return String::new(),
+    };
+    match ratings.get(at) {
+        Some(r) if r & 0x80 == 0 && board == "ESRB" => named(format!("ESRB {}", r & 0x1F), match r & 0x1F { 3 => Some("EC"), 6 => Some("E"), 10 => Some("E10+"), 13 => Some("T"), 17 => Some("M"), _ => None }),
+        Some(r) if r & 0x80 == 0 => format!("{board} {}", r & 0x1F),
+        _ => String::new(),
+    }
+}
+
+/// Of a ticket or TMD: only whether there is one, as checking it takes Nintendo's keys
+fn signature(b: &[u8]) -> &'static str {
+    if part(b, 4, 256).iter().all(|c| *c == 0) { "none (fakesigned)" } else { "present" }
 }
 
 fn gc_wii(f: &mut Fields, at: At) {
@@ -1011,6 +1094,54 @@ mod tests {
         assert_eq!([f("Format"), f("Mapper"), f("Submapper"), f("CHR ROM"), f("PRG ROM")], ["NES 2.0", "257", "3", "96 bytes", "32 KiB"]);
         assert_eq!([f("PRG RAM"), f("PRG NVRAM"), f("CHR RAM"), f("Timing")], ["none", "8 KiB", "8 KiB", "PAL"]);
         assert_eq!([f("Console"), f("Vs. System PPU"), f("Default expansion device")], ["Vs. System", "2 (RP2C04-0001)", "8 (Zapper)"]);
+    }
+
+    #[test]
+    fn wii_channels() {
+        let put = |b: &mut Vec<u8>, at: usize, what: &[u8]| {
+            b.resize(b.len().max(at + what.len()), 0);
+            b[at..at + what.len()].copy_from_slice(what);
+        };
+        let wide = |t: &str| t.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let whole = |kind: u8, banner: &[u8]| {
+            let mut b = Vec::new();
+            for (i, n) in [32u32, 0x4973_0000, 0x40, 0, 0x2A4, 0x1E4 + 72, 0x80, banner.len() as u32].iter().enumerate() {
+                put(&mut b, i * 4, &n.to_be_bytes());
+            }
+            let (ticket, tmd) = (0x80, 0x80 + 0x2C0);
+            put(&mut b, ticket + 0x1D8, &0x0123_4567u32.to_be_bytes());
+            put(&mut b, ticket + 0x264, &[0, 0, 0, 4, 0, 0, 0, 10]);
+            put(&mut b, ticket + 0x2A3, &[0]);
+            put(&mut b, tmd + 4, &[1]);
+            put(&mut b, tmd + 0x184, &[0, 0, 0, 1, 0, 0, 0, 37, 0, 1, 0, kind]);
+            put(&mut b, tmd + 0x190, b"WR9E\0\0\0\x0108\0\0\0\x01\x80\x06");
+            put(&mut b, tmd + 0x1DC, &[0, 2, 0, 2, 0, 1]);
+            put(&mut b, tmd + 0x1E4 + 6, &[0x80, 1, 0, 0, 0, 0, 0, 0, 4, 0]);
+            put(&mut b, tmd + 0x1E4 + 36 + 6, &[0, 1, 0, 0, 0, 0, 0, 0, 4, 0]);
+            let data = (tmd + 0x1E4 + 72).next_multiple_of(64);
+            put(&mut b, data + 0x80, banner);
+            b
+        };
+        let mut banner = Vec::new();
+        put(&mut banner, 0, b"rm9 100910");
+        put(&mut banner, 0x80, b"IMET");
+        put(&mut banner, 0x9C, &wide("ロックマン９"));
+        put(&mut banner, 0x9C + 84, &wide("MEGA MAN 9"));
+        put(&mut banner, 0x9C + 84 * 2, &wide("MEGA MAN 9"));
+        put(&mut banner, 0x9C + 840, &[0]);
+        let f = of("wii", "wad", whole(1, &banner));
+        assert_eq!([f("Title"), f("Title (Japanese)"), f("Title (German)"), f("Build"), f("Product code"), f("Kind"), f("Maker")], ["MEGA MAN 9", "ロックマン９", "", "rm9 100910", "WR9E", "channel", "08 (Capcom)"]);
+        assert_eq!([f("Region lock"), f("Age rating"), f("Version"), f("Required IOS"), f("Contents"), f("Installed size")], ["USA", "ESRB 6 (E)", "2", "IOS37", "2 (1 shared)", "2 KiB"]);
+        assert_eq!([f("Ticket signature"), f("TMD signature"), f("Bound to console"), f("Trial limit")], ["none (fakesigned)", "present", "0x01234567", "10 launches"]);
+        let mut banner = Vec::new();
+        put(&mut banner, 0x40, b"WIBN");
+        put(&mut banner, 0x60, &wide("ＤＬＣ"));
+        put(&mut banner, 0xE0, &[0]);
+        let f = of("wii", "wad", whole(5, &banner));
+        assert_eq!([f("Title"), f("Kind")], ["ＤＬＣ", "downloadable content"]);
+        // Cut off anywhere, it is still no reason to fail.
+        let all = whole(1, &banner);
+        (0..all.len()).step_by(7).for_each(|n| drop(of("wii", "wad", all[..n].to_vec())));
     }
 
     #[test]

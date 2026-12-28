@@ -38,6 +38,8 @@ void gamechecker_close(gamechecker *ctx);
  * matched_bytes, based_on, database, metadata {}, series[], genres[], licenses[], developers[], publishers[], hubs[], hub_links[] {id, kind, name, url, badge}, also_matches[], notes[]. */
 char *gamechecker_identify_json(gamechecker *ctx, const char *path, char **err);
 gamechecker_value *gamechecker_identify(gamechecker *ctx, const char *path, char **err);
+/* The same without reading all of the file: by header, name and size. Never "found", except for archives. */
+char *gamechecker_identify_quick_json(gamechecker *ctx, const char *path, char **err);
 
 /* Pictures of a game, given its result as JSON: {"boxart": [{url, release}, ...], "title_screen",
  * "screenshot", "logo"}, likely addresses without using the network; or, from find_artwork,

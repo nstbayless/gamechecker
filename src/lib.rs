@@ -120,6 +120,13 @@ impl Checker {
         Ok(game)
     }
 
+    /// Fast, but never certain: see [`identify::identify_quick`].
+    pub fn identify_quick(&self, path: &Path) -> Result<Game> {
+        let mut game = identify::identify_quick(path, &self.db, &self.ra).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))))?;
+        self.hubs.annotate(&mut game);
+        Ok(game)
+    }
+
     /// For a file of which only the start and the end are there: see [`identify::identify_part`].
     pub fn identify_part(&self, path: &Path) -> Result<Game> {
         let mut game = identify::identify_part(path, &self.db, &self.ra)?;
