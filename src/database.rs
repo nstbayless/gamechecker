@@ -59,7 +59,7 @@ CREATE TABLE ser(v TEXT, rec INTEGER, PRIMARY KEY(v,rec)) WITHOUT ROWID;
 CREATE TABLE nm(v TEXT, rec INTEGER, PRIMARY KEY(v,rec)) WITHOUT ROWID;
 "; // h.k: 0 CRC32, 1 MD5 (only if there is no SHA1), 2 SHA1
 
-/// Where the index is kept: $GAMECHECKER_DB, else the cache folder shared with categorize.py.
+/// Where the index is kept: $GAMECHECKER_DB, else the cache folder shared with oldversion/categorize.py.
 pub fn default_path() -> PathBuf {
     if let Some(p) = std::env::var_os("GAMECHECKER_DB") {
         return p.into();
