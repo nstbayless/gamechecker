@@ -76,7 +76,8 @@ Everything is read in-process, by pure-Rust code; no external programs.
   [`nod`](https://crates.io/crates/nod) (feature `gamecube-wii`, on by default). RVZ/WIA files carry the
   original disc's hashes, which are used when present; other images are hashed in full.
 - Xbox game partitions (`.xiso`): title, title ID and regions from `default.xbe`. Redump lists whole discs
-  only, so these are never more than "unsure". Nintendo 3DS `.3ds`/`.cci`: product code.
+  only, so these are never more than "unsure". Nintendo 3DS `.3ds`/`.cci`/`.cxi`: product code; `.cia`:
+  that and the title, as far as it is not encrypted.
 - Archives: `.zip` and `.7z` (LZMA/LZMA2), including discs inside them.
 
 ## Looking inside

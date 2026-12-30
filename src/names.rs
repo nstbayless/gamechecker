@@ -28,7 +28,7 @@ re!(TAG, r"[(\[]([^)\]]*)[)\]]");
 re!(UNOFFICIAL, r"(?i)\b(pirate|hack)\b");
 re!(WORD, r"[a-z0-9]+");
 re!(NOT_SLUG, r"[^a-z0-9]+");
-re!(COLLECTOR, r"^\d{4} - |\s+#\s.*$");
+re!(COLLECTOR, r"^\d{4} - |^[0-9A-Fa-f]{16}(?: - |[ _]+)|\s+#\s.*$");
 static REGION_PREFIX: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     REGIONS.iter().filter(|(k, _)| k.len() > 1).map(|(k, v)| (Regex::new(&format!(r"^{}\b", regex::escape(k))).unwrap(), *v)).collect()
 });
@@ -110,7 +110,8 @@ pub fn slug(name: &str) -> String {
     if s.is_empty() { "unnamed".into() } else { s }
 }
 
-/// The name in a file name without what collectors add: "0056 - Name", "Name # NES".
+/// The name in a file name without what collectors add: "0056 - Name", "Name # NES", and a title ID as
+/// 3DS files have: "0004000000125500 Name".
 pub fn of_file(stem: &str) -> String {
     COLLECTOR.replace_all(stem, "").into_owned()
 }
@@ -140,6 +141,7 @@ mod tests {
         assert_eq!(slug("Pokémon Party mini"), "pokemon-party-mini");
         assert_eq!(of_file("Zelda 2 - the Adventure of Link # NES"), "Zelda 2 - the Adventure of Link");
         assert_eq!(of_file("0123 - Zelda"), "Zelda");
+        assert_eq!((of_file("0004000000125500 Zelda").as_str(), of_file("000400000012550G Zelda").as_str(), of_file("0004000000125500").as_str()), ("Zelda", "000400000012550G Zelda", "0004000000125500"));
         assert!(is_unofficial("Super Metroid (Japan, USA)[h2]") && is_unofficial("X [T-En by Y]") && !is_unofficial("X (USA) [!]"));
     }
 }

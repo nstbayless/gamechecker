@@ -267,7 +267,7 @@ impl Database {
     }
 }
 
-static NINTENDO_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:DMG|CGB|AGB|NTR|TWL|NUS|SNS|SNSP|SHVC|RVL|(?:DL-)?DOL)-([A-Z0-9]{4})(?:-|$)").unwrap());
+static NINTENDO_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:DMG|CGB|AGB|NTR|TWL|NUS|SNS|SNSP|SHVC|RVL|(?:DL-)?DOL|[CK]TR-[A-Z])-([A-Z0-9]{4})(?:-|$)").unwrap());
 static DISC_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z0-9]{4}\d[A-Z0-9]$").unwrap());
 static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d\d$").unwrap());
 static MK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^MK-?").unwrap());

@@ -88,6 +88,8 @@
       "name": "Nintendo 3DS",
       "files": [
         { "name": ["*.3ds", "*.cci"], "magic": { "offset": 256, "data": "NCSD" } },
+        { "name": ["*.cxi"], "magic": { "offset": 256, "data": "NCCH" } },
+        { "name": ["*.cia"], "magic": { "offset": 0, "data": "\\x20\\x20\\x00\\x00\\x00\\x00\\x00\\x00" } },
         { "name": ["*.cia", "*.3ds", "*.cci", "*.cxi"] }
       ]
     },

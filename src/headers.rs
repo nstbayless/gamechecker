@@ -245,14 +245,73 @@ mod tests {
     }
 }
 
-/// Nintendo 3DS cartridge image (NCSD): the product code of its first partition, e.g. CTR-P-BRCE.
-pub fn of_3ds(head: &[u8]) -> Header {
-    let code = latin1(get(head, 0x4150, 0x4160).split(|&c| c == 0).next().unwrap_or(&[]));
-    if get(head, 0x100, 0x104) != b"NCSD" || !code.starts_with("CTR-") {
-        return Header::default();
+/// Where the parts of a CIA are, the archive that 3DS titles are installed from
+pub struct Cia {
+    pub tmd: u64,
+    pub content: u64,
+    pub content_size: u64,
+    /// Not in all: what the console shows before it is installed. The icon with the title is 0x400 in.
+    pub meta: Option<u64>,
+}
+
+impl Cia {
+    pub fn of(src: &dyn readers::Source) -> Option<Cia> {
+        let h = src.read_at(0, 0x20);
+        let le = |at: usize| h.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).map(u64::from);
+        if le(0)? != 0x2020 || le(4)? != 0 {
+            return None;
+        }
+        let round = |n: u64| n.div_ceil(64) * 64;
+        let ticket = round(0x2020) + round(le(8)?);
+        let tmd = ticket + round(le(12)?);
+        let content = tmd + round(le(16)?);
+        let content_size = le(0x18)? | le(0x1C)? << 32;
+        if content_size > 1 << 40 {
+            return None;
+        }
+        Some(Cia { tmd, content, content_size, meta: (le(20)? >= 0x400 + 0x2008).then(|| round(content + content_size)) })
+    }
+
+    /// The title in English, else the first one there is: "short", and the long one that may have several lines
+    pub fn title(&self, src: &dyn readers::Source) -> Option<(String, String)> {
+        let icon = src.read_at(self.meta? + 0x400, 0x2008);
+        if !icon.starts_with(b"SMDH") {
+            return None;
+        }
+        let text = |at: usize, n: usize| {
+            let units: Vec<u16> = get(&icon, at, at + n).chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).take_while(|u| *u != 0).collect();
+            String::from_utf16_lossy(&units).split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        // Sixteen languages, of which the second is English
+        [1].into_iter().chain(0..16).map(|i| 8 + i * 0x200).map(|at| (text(at, 0x80), text(at + 0x80, 0x100))).find(|t| !t.0.is_empty())
+    }
+}
+
+/// "Name (CTR-P-AJRE)": what a 3DS file's name says, for one whose contents are encrypted
+pub fn of_3ds_name(name: &str) -> Header {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[CK]TR-[A-Z]-[A-Z0-9]{4}\b").unwrap());
+    let code = CODE.find(name).map(|m| m.as_str().to_string());
+    Header { title: None, region: code.as_ref().and_then(|c| letter(*c.as_bytes().last()?)).map(String::from), code }
+}
+
+/// Nintendo 3DS: the product code of the game, e.g. CTR-P-BRCE, in a cartridge image (NCSD) of its first
+/// partition, in a CIA of its first content, or in that alone (NCCH). A CIA may also have the title.
+pub fn of_3ds(src: &dyn readers::Source) -> Header {
+    let cia = Cia::of(src);
+    let start = match &cia {
+        Some(cia) => cia.content,
+        None if src.read_at(0x100, 4) == b"NCSD" => 0x4000,
+        None => 0,
+    };
+    let title = cia.and_then(|c| c.title(src)).map(|t| t.0);
+    let h = src.read_at(start + 0x100, 0x60);
+    let code = latin1(get(&h, 0x50, 0x60).split(|&c| c == 0).next().unwrap_or(&[]));
+    // The contents of a CIA may be encrypted as a whole.
+    if get(&h, 0, 4) != b"NCCH" || !(code.starts_with("CTR-") || code.starts_with("KTR-")) {
+        return Header { title, ..Default::default() };
     }
     let region = code.as_bytes().last().and_then(|&c| letter(c)).map(String::from);
-    Header { title: None, code: Some(code), region }
+    Header { title, code: Some(code), region }
 }
 
 /// Xbox game partition (XDVDFS, as in an .xiso): the certificate of /default.xbe gives the title,

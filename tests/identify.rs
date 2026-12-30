@@ -588,6 +588,51 @@ fn xbox_title_id_and_region() {
     assert_eq!(t.identify("j.iso", &xiso(0x4D53_0004, "Halo", 2)).name, s("Halo (Japan)"));
 }
 
+/// A 3DS title as it is installed: with a product code unless its content is encrypted, and with an icon if it has a title
+fn cia(code: &str, title: &str) -> Vec<u8> {
+    let mut d = vec![0u8; 0x8000];
+    for (at, n) in [(0, 0x2020u32), (8, 0xA00), (12, 0x350), (16, 0xB34), (20, if title.is_empty() { 0 } else { 0x3AC0 }), (24, 0x800)] {
+        d[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    if !code.is_empty() {
+        d[0x3A00..0x3A04].copy_from_slice(b"NCCH");
+        d[0x3A50..0x3A50 + code.len()].copy_from_slice(code.as_bytes());
+    }
+    if !title.is_empty() {
+        d[0x4500..0x4504].copy_from_slice(b"SMDH");
+        for (i, u) in title.encode_utf16().enumerate() {
+            d[0x4708 + 2 * i..0x470A + 2 * i].copy_from_slice(&u.to_le_bytes());
+        }
+    }
+    d
+}
+
+#[test]
+fn cia_files() {
+    let mut t = T::new();
+    let system = "Nintendo - Nintendo 3DS";
+    t.list(system, Some("Legend of Zelda, The - Majora's Mask 3D (USA)"), Entry { serial: Some("CTR-P-AJRE"), ..Default::default() });
+    t.list(system, Some("Pushmo (USA)"), Entry { serial: Some("JCAE"), ..Default::default() });
+    let zelda = "Legend of Zelda, The - Majora's Mask 3D (USA)";
+    for (file, code, title, name) in [
+        ("a.cia", "CTR-P-AJRE", "", zelda),
+        ("b.cia", "", "The Legend of Zelda: Majora's Mask 3D", zelda),
+        ("0004000000125500 The Legend of Zelda - Majora's Mask 3D (CTR-P-AJRE) (v0.0.0) (W).cia", "", "", zelda),
+        // Those that were only sold online have another letter there.
+        ("c.cia", "CTR-N-JCAE", "", "Pushmo (USA)"),
+    ] {
+        let g = t.identify(file, &cia(code, title));
+        assert_eq!((g.name, g.system.id, g.system.certainty.as_str()), (s(name), s("3ds"), "found"), "{file}");
+    }
+    // Only its name says which of them it is.
+    t.list(system, Some("Legend of Zelda, The - Majora's Mask 3D (Europe)"), Entry { serial: Some("CTR-P-AJRP"), ..Default::default() });
+    let g = t.identify("The Legend of Zelda - Majora's Mask 3D (CTR-P-AJRP) (W).cia", &cia("", ""));
+    assert_eq!((g.name, g.region), (s("Legend of Zelda, The - Majora's Mask 3D (Europe)"), s("Europe")));
+    // The game of a CIA by itself
+    let whole = cia("CTR-P-AJRE", "");
+    assert_eq!(t.identify("a.cxi", &whole[0x3900..]).name, s(zelda));
+}
+
 #[test]
 fn gamecube_ciso_header() {
     let mut t = T::new();

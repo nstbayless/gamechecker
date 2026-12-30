@@ -157,7 +157,10 @@ pub fn rom(system: &str, ext: &str, src: &dyn Source, size: u64) -> Vec<Field> {
         "gb" | "gbc" => gb(&mut f, &head, size, src),
         "gba" => gba(&mut f, &head),
         "nds" => nds(&mut f, &at(0, 0x400), &at),
-        "3ds" => ctr(&mut f, &head, &at),
+        "3ds" => match crate::headers::Cia::of(src) {
+            Some(c) => cia(&mut f, &c, src, &at),
+            None => ctr(&mut f, &head, &at),
+        },
         "n64" => n64(&mut f, at(0, 0x1000)),
         "snes" => snes(&mut f, ext, size, &at),
         "vb" if size >= 0x220 => vb(&mut f, &at(size - 0x220, 0x20)),
@@ -441,6 +444,27 @@ fn ctr(f: &mut Fields, h: &[u8], at: At) {
     if first > 0 {
         ncch(f, &at(first, 0x200));
     }
+}
+
+fn cia(f: &mut Fields, c: &crate::headers::Cia, src: &dyn Source, at: At) {
+    if let Some((short, long)) = c.title(src) {
+        f.add(mark!("Title"), if long.is_empty() { short } else { long });
+    }
+    f.add(mark!("Format"), "CIA");
+    let t = at(c.tmd, 0xB04 + 0x30 * 64);
+    let id = part(&t, 0x18C, 8);
+    if id.len() == 8 && t.len() >= 0xB04 {
+        f.hex(mark!("Title id"), be(id, 0, 8), 16);
+        f.add(mark!("Kind"), match be(id, 0, 4) { 0x40000 => "game", 0x40001 => "download play", 0x40002 => "demo", 0x4000E => "update", 0x4008C => "downloadable content", k if k & 0x10 != 0 => "system", _ => "" });
+        let v = be(&t, 0x1DC, 2);
+        f.add(mark!("Version"), format!("{}.{}.{}", v >> 10, v >> 4 & 63, v & 15));
+        let contents: Vec<&[u8]> = part(&t, 0xB04, 0x30 * be(&t, 0x1DE, 2).min(64) as usize).chunks_exact(0x30).collect();
+        if contents.iter().any(|c| be(c, 6, 2) & 1 != 0) {
+            f.add(mark!("Encryption"), "encrypted");
+            return;
+        }
+    }
+    ncch(f, &at(c.content, 0x200));
 }
 
 fn ncch(f: &mut Fields, h: &[u8]) {
@@ -1185,6 +1209,35 @@ mod tests {
         b.chunks_exact_mut(2).for_each(|w| w.swap(0, 1));
         let f = of("n64", "v64", b);
         assert_eq!([f("Title"), f("Product code"), f("Region"), f("Medium"), f("Byte order")], ["SUPER MARIO 64", "NSME", "USA", "cartridge", "pairs swapped (.v64)"]);
+    }
+
+    #[test]
+    fn cia_file() {
+        let of = |encrypted: bool| {
+            let mut b = vec![0u8; 0x8000];
+            let mut put = |at: usize, d: &[u8]| b[at..at + d.len()].copy_from_slice(d);
+            // Certificates at 0x2040, ticket at 0x2A40, title metadata at 0x2DC0, content at 0x3900, icon at 0x4100 + 0x400
+            for (at, n) in [(0, 0x2020u32), (8, 0xA00), (12, 0x350), (16, 0xB34), (20, 0x3AC0), (24, 0x800)] {
+                put(at, &n.to_le_bytes());
+            }
+            put(0x2DC0 + 0x18C, &0x0004_0000_0012_5500u64.to_be_bytes());
+            put(0x2DC0 + 0x1DC, &[4, 0x10, 0, 1]);
+            put(0x2DC0 + 0xB04 + 7, &[encrypted as u8]);
+            if !encrypted {
+                put(0x3900 + 0x100, b"NCCH");
+                put(0x3900 + 0x150, b"CTR-P-AJRE");
+            }
+            put(0x4500, b"SMDH");
+            put(0x4508 + 0x200, &"Majora".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+            put(0x4508 + 0x280, &"Majora's\nMask".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+            let size = b.len() as u64;
+            let all = rom("3ds", "cia", &Bytes(b), size);
+            move |name: &str| all.iter().find(|f| f.name == name).map_or(String::new(), |f| f.value.clone())
+        };
+        let f = of(false);
+        assert_eq!([f("Title"), f("Format"), f("Title id"), f("Kind"), f("Version"), f("Product code"), f("Region")], ["Majora's Mask", "CIA", "0x0004000000125500", "game", "1.1.0", "CTR-P-AJRE", "USA"]);
+        let f = of(true);
+        assert_eq!([f("Title"), f("Encryption"), f("Product code")], ["Majora's Mask", "encrypted", ""]);
     }
 
     #[test]

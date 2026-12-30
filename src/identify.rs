@@ -283,7 +283,8 @@ impl File {
                 return headers::of_gc_wii(&self.head(0x8080));
             }
             match (self.system.as_deref(), self.member) {
-                (Some("3ds"), _) => return headers::of_3ds(&self.head(0x4160)),
+                (Some("3ds"), None) => return headers::of_3ds(&FileSrc(self.path.clone())),
+                (Some("3ds"), Some(i)) => return self.entries.as_ref().map(|e| headers::of_3ds(&*e[i])).unwrap_or_default(),
                 (Some("xbox"), None) => return headers::of_xbox(&FileSrc(self.path.clone())),
                 (Some("xbox"), Some(i)) => return self.entries.as_ref().map(|e| headers::of_xbox(&*e[i])).unwrap_or_default(),
                 _ => {}
@@ -567,8 +568,13 @@ fn note_code_conflict(g: &mut Game, code: &str, owners: &[Record]) {
 // weak evidence
 // --------------------------------------------------------------------------
 fn by_clues(f: &File, db: &Database) -> Game {
-    let header = f.header().clone();
+    let mut header = f.header().clone();
     let sid = f.system.as_deref();
+    let mut place = "header";
+    if sid == Some("3ds") && header.code.is_none() {
+        let named = headers::of_3ds_name(&f.stem);
+        (header.code, header.region, place) = (named.code, named.region, "file name");
+    }
     let mut clues: Vec<(u32, String, Vec<Record>)> = Vec::new();
     if let Some(sid) = sid {
         // On a tie the first wins: the title, as a wrong product code goes unnoticed for longer.
@@ -576,7 +582,7 @@ fn by_clues(f: &File, db: &Database) -> Game {
             clues.push((3, format!("title in the header ({t})"), db.by_title(t, sid)));
         }
         if let Some(c) = &header.code {
-            clues.push((3, format!("product code in the header ({c})"), db.by_code(c, sid)));
+            clues.push((3, format!("product code in the {place} ({c})"), db.by_code(c, sid)));
         }
         let mut by_name: Vec<Record> = db.by_filename(&f.name).into_iter().filter(|r| r.system == sid).collect();
         if by_name.is_empty() {
