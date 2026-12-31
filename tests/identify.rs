@@ -481,6 +481,18 @@ fn hack_uses_the_original_games_art() {
 }
 
 #[test]
+fn listed_hacks_name_their_original() {
+    let mut t = T::new();
+    let hacked = |n| gba_with(b"KIRBY DX", b"A7KE", n);
+    t.list(GBA, Some("Kirby (USA)"), Entry { data: Some(&gba()), rom_name: Some("Kirby (USA).gba"), ..Default::default() });
+    t.list(GBA, Some("Kirby Deluxe [Hack by Someone]"), Entry { data: Some(&hacked(2)), rom_name: Some("Kirby (USA).gba"), ..Default::default() });
+    t.list(GBA, Some("Kirby Alone [Hack by Someone]"), Entry { data: Some(&hacked(3)), rom_name: Some("KirbyAlone_v1.gba"), ..Default::default() });
+    let g = t.identify("a.gba", &hacked(2));
+    assert_eq!((g.title, g.based_on, g.region), (s("Kirby Deluxe"), s("Kirby (USA)"), s("USA")));
+    assert_eq!((t.identify("a.gba", &hacked(3)).based_on, t.identify("a.gba", &gba()).based_on), (None, None));
+}
+
+#[test]
 fn no_game_no_art() {
     let t = T::new();
     assert!(t.boxart(&t.identify("a.dat", b"hello")).is_empty());

@@ -494,7 +494,10 @@ fn by_contents(f: &mut File, db: &Database, ra: &RetroAchievements) -> Option<Ga
             recs = Vec::new();
         }
         if !recs.is_empty() {
+            let files: Vec<_> = recs.iter().map(|r| (r.name.clone(), r.rom_name.clone())).collect();
             let mut g = game_from(f, recs, FOUND, vec![format!("{how} of the {}", h.label)], None);
+            let files = files.into_iter().filter(|r| r.0 == g.name).filter_map(|r| r.1).collect();
+            find_original(&mut g, files, db);
             g.sha1 = Some(hashing::hex(&h.sha1));
             g.matched_bytes = h.size;
             let code = if f.system.is_some() { f.header().code.clone() } else { None };
@@ -745,6 +748,26 @@ fn truthy(v: Option<&Value>) -> bool {
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// Hacks are listed by their own name, but some with the file name of the game that they are made from:
+/// "Super Mario Land 2 DX [Hack by toruzz]", "Super Mario Land 2 - 6 Golden Coins (USA, Europe).gb"
+fn find_original(g: &mut Game, files: Vec<String>, db: &Database) {
+    let Some(sid) = g.system.id.clone().filter(|_| g.tags.iter().any(|t| t == "Hack" || t.starts_with("Hack "))) else { return };
+    let mine = names::key(g.name.as_deref().unwrap_or(""));
+    for file in files {
+        let stem = file.rsplit_once('.').map_or(file.as_str(), |f| f.0);
+        let key = names::key(stem);
+        // It may just as well be the hack's own file name.
+        let games: Vec<Record> = db.by_title(stem, &sid).into_iter().filter(|r| key != mine && r.name.is_some() && names::key(r.name()) == key).collect();
+        if let Some(original) = games.iter().find(|r| r.name() == stem).or(games.first()) {
+            g.based_on = Some(original.name().to_string());
+            if g.region.is_none() {
+                g.region = Some(names::regions(stem).join(", ")).filter(|r| !r.is_empty());
+            }
+            return;
+        }
     }
 }
 
