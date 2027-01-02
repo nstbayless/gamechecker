@@ -292,6 +292,50 @@ pub fn prefetch(entries: &[Rc<Entry>], n: usize) {
     });
 }
 
+/// Reads these members from start to end, in one go: from a solid .7z each on its own would mean decompressing all that
+/// come before it again. `f`: which of them, and its next bytes. An error of its own ends it.
+pub fn stream_all(entries: &[Rc<Entry>], f: &mut dyn FnMut(usize, &[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut left: Vec<usize> = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if matches!(entry.kind, Kind::SevenZ(_)) {
+            left.push(i);
+            continue;
+        }
+        entry.with_reader(&mut |r| pass_on(r, &mut |b| f(i, b)))?;
+    }
+    let Some(first) = left.first() else { return Ok(()) };
+    let mut z = sevenz_rust2::ArchiveReader::new(BufReader::new(entries[*first].place.reader()?), sevenz_rust2::Password::empty()).map_err(std::io::Error::other)?;
+    let (mut index, mut result) = (0usize, Ok(()));
+    z.for_each_entries(|e, r| {
+        if e.is_directory() || !e.has_stream() {
+            return Ok(true);
+        }
+        index += 1;
+        match left.iter().position(|i| matches!(entries[*i].kind, Kind::SevenZ(k) if k == index - 1)) {
+            Some(at) => {
+                let i = left.remove(at);
+                result = pass_on(r, &mut |b| f(i, b));
+            }
+            None => { std::io::copy(r, &mut std::io::sink())?; }
+        }
+        Ok(result.is_ok() && !left.is_empty())
+    }).map_err(std::io::Error::other)?;
+    result?;
+    if left.is_empty() { Ok(()) } else { Err(std::io::ErrorKind::UnexpectedEof.into()) }
+}
+
+fn pass_on(r: &mut dyn Read, f: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => f(&buf[..n])?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Members of a .zip/.7z (directories left out); None if it is not an archive that opens.
 pub fn archive_entries(path: &Path) -> Option<Vec<Rc<Entry>>> {
     archive_entries_from(path, &Place::File(path.to_path_buf()))
